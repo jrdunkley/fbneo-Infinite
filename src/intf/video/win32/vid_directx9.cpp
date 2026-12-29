@@ -1251,7 +1251,9 @@ static int dx9Init()
 		d3dpp.hDeviceWindow					= hVidWnd;
 		d3dpp.FullScreen_RefreshRateInHz	= D3DPRESENT_RATE_DEFAULT;
 		d3dpp.Windowed						= bVidDX9WinFullscreen;
-		d3dpp.PresentationInterval			= (bVidDX9WinFullscreen && bVidVSync) ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_DEFAULT;
+		// T-1191: D3DPRESENT_INTERVAL_DEFAULT waits for the vertical blank, so fullscreen was synchronised even with
+		// VSync off. Off is IMMEDIATE now, as in Fightcade; on is what it was (ONE in a window, the default exclusive).
+		d3dpp.PresentationInterval			= !bVidVSync ? D3DPRESENT_INTERVAL_IMMEDIATE : (bVidDX9WinFullscreen ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_DEFAULT);
 		if (bVidDX9WinFullscreen) {
 			d3dpp.SwapEffect = D3DSWAPEFFECT_COPY;
 			MoveWindow(hScrnWnd, 0, 0, d3dpp.BackBufferWidth, d3dpp.BackBufferHeight, TRUE);
@@ -2266,11 +2268,16 @@ static int dx9AltSetHardFX(int nHardFX)
 	return r;
 }
 
+static bool bAltNeedReset = false;
+static bool bAltDeviceRemovedPosted = false;
+
 static int dx9AltInit()
 {
 	DX9TransitionGuard transition;
 	bAltPresentLogged = false;
 	bAltResourcesLost = false;
+	bAltNeedReset = false;
+	bAltDeviceRemovedPosted = false;
 	nAltResetAttempt = 0;
 	bAltTraceCoopKnown = bAltTracePresentKnown = false;
 	InfiniteVideoTraceState("init", hScrnWnd, 0, nVidFullscreen, bVidDX9WinFullscreen);
@@ -2352,7 +2359,9 @@ static int dx9AltInit()
 		d3dpp.FullScreen_RefreshRateInHz = bVidDX9WinFullscreen ? D3DPRESENT_RATE_DEFAULT :
 			InfiniteFullscreenRefresh(pD3D, nD3DAdapter, d3dpp.BackBufferFormat, d3dpp.BackBufferWidth, d3dpp.BackBufferHeight, dm.RefreshRate);
 		d3dpp.Windowed = bVidDX9WinFullscreen;
-		d3dpp.PresentationInterval = (bVidDX9WinFullscreen && bVidVSync) ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_DEFAULT;
+		// T-1191: D3DPRESENT_INTERVAL_DEFAULT waits for the vertical blank, so fullscreen was synchronised even with
+		// VSync off. Off is IMMEDIATE now, as in Fightcade; on is what it was (ONE in a window, the default exclusive).
+		d3dpp.PresentationInterval = !bVidVSync ? D3DPRESENT_INTERVAL_IMMEDIATE : (bVidDX9WinFullscreen ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_DEFAULT);
 		if (bVidDX9WinFullscreen) {
 			d3dpp.SwapEffect = D3DSWAPEFFECT_COPY;
 			MoveWindow(hScrnWnd, 0, 0, d3dpp.BackBufferWidth, d3dpp.BackBufferHeight, TRUE);
@@ -2391,6 +2400,12 @@ static int dx9AltInit()
 		createResult = pD3DAltEx->CreateDeviceEx(nD3DAdapter, D3DDEVTYPE_HAL, hVidWnd, dwBehaviorFlags, &d3dpp, d3dpp.Windowed ? NULL : &dx9AltModeEx, &pDeviceEx);
 		pD3DDevice = pDeviceEx;
 		InfiniteLog("video: DX9 Alt %s device via Direct3D9Ex -> 0x%08x", d3dpp.Windowed ? "windowed" : "fullscreen", (unsigned)createResult);
+		if (SUCCEEDED(createResult) && pDeviceEx) {
+			// T-1191: no more than one finished frame may wait on the GPU (the default allows three)
+			HRESULT latency = pDeviceEx->SetMaximumFrameLatency(1);
+			InfiniteLog("video: DX9 Alt present interval 0x%08x (%s), swap effect %d, max frame latency 1 -> 0x%08x", (unsigned)d3dpp.PresentationInterval,
+				d3dpp.PresentationInterval == D3DPRESENT_INTERVAL_IMMEDIATE ? "immediate" : "vertical blank", (int)d3dpp.SwapEffect, (unsigned)latency);
+		}
 	} else {
 		createResult = pD3D->CreateDevice(nD3DAdapter, D3DDEVTYPE_HAL, hVidWnd, dwBehaviorFlags, &d3dpp, &pD3DDevice);
 	}
@@ -2547,6 +2562,7 @@ static int dx9AltReset()
 	HRESULT result;
 	if (pD3DAltEx) {
 		result = ((IDirect3DDevice9Ex*)pD3DDevice)->ResetEx(&requested, requested.Windowed ? NULL : &dx9AltModeEx);
+		if (SUCCEEDED(result)) ((IDirect3DDevice9Ex*)pD3DDevice)->SetMaximumFrameLatency(1);	// T-1191: kept through a reset
 	} else {
 		result = pD3DDevice->Reset(&requested);
 	}
@@ -2576,6 +2592,7 @@ static int dx9AltReset()
 	pD3DDevice->SetSamplerState(0, D3DSAMP_MAGFILTER, bVidDX9Bilinear ? D3DTEXF_LINEAR : D3DTEXF_POINT);
 	UpdateShaderVariables();
 	bAltResourcesLost = false;
+	bAltNeedReset = false;
 
 	nImageWidth = 0; nImageHeight = 0;
 
@@ -2786,7 +2803,7 @@ static int dx9AltFrame(bool bRedraw)	// bRedraw = 0
 		return 1;
 	}
 
-	if (bAltResourcesLost) {
+	if (bAltResourcesLost || bAltNeedReset) {
 		if (!InfiniteFullscreenResetAllowed()) {
 			Sleep(5);
 			return 1;
@@ -2794,7 +2811,8 @@ static int dx9AltFrame(bool bRedraw)	// bRedraw = 0
 		dx9AltReset();
 		return 1;
 	}
-	HRESULT nCoopLevel = pD3DDevice->TestCooperativeLevel();
+	// Direct3D9Ex deprecates TestCooperativeLevel (it always returns S_OK); use CheckDeviceState.
+	HRESULT nCoopLevel = pD3DAltEx ? ((IDirect3DDevice9Ex*)pD3DDevice)->CheckDeviceState(hVidWnd) : pD3DDevice->TestCooperativeLevel();
 	if (InfiniteVideoTraceEnabled()) {
 		static HRESULT previous = S_OK;
 		if (nCoopLevel != previous) InfiniteVideoTraceState("frame-coop", hVidWnd, (unsigned)nCoopLevel, d3dpp.Windowed);
@@ -2803,8 +2821,18 @@ static int dx9AltFrame(bool bRedraw)	// bRedraw = 0
 		nAltTraceCoop = (unsigned)nCoopLevel; bAltTraceCoopKnown = true;
 		previous = nCoopLevel;
 	}
-	if (nCoopLevel != D3D_OK) {		// We've lost control of the screen
-		if (nCoopLevel != D3DERR_DEVICENOTRESET) {
+	if (nCoopLevel == D3DERR_DEVICEREMOVED) {
+		if (!bAltDeviceRemovedPosted) {
+			bAltDeviceRemovedPosted = true;
+			InfiniteLog("video: DX9 Alt device removed (0x%08x); requesting video reinit", (unsigned int)nCoopLevel);
+			if (hScrnWnd) PostMessage(hScrnWnd, WM_APP + 0, 0, 0);
+		}
+		return 1;
+	}
+	if (nCoopLevel != D3D_OK && nCoopLevel != S_PRESENT_OCCLUDED) {		// We've lost control of the screen or display mode changed
+		bool canReset = pD3DAltEx ? (nCoopLevel == D3DERR_DEVICEHUNG || nCoopLevel == D3DERR_DEVICELOST || nCoopLevel == D3DERR_DEVICENOTRESET || nCoopLevel == S_PRESENT_MODE_CHANGED)
+		                          : (nCoopLevel == D3DERR_DEVICENOTRESET);
+		if (!canReset) {
 			return 1;
 		}
 
@@ -2839,7 +2867,7 @@ static int dx9AltPaint(int bValidate)
 		if (DX9ResetTestEnabled()) InfiniteLog("video: paint deferred during device transition");
 		return 1;
 	}
-	HRESULT paintCoop = pD3DDevice->TestCooperativeLevel();
+	HRESULT paintCoop = pD3DAltEx ? ((IDirect3DDevice9Ex*)pD3DDevice)->CheckDeviceState(hVidWnd) : pD3DDevice->TestCooperativeLevel();
 	if (InfiniteVideoTraceEnabled()) {
 		static HRESULT previous = S_OK;
 		if (paintCoop != previous) InfiniteVideoTraceState("paint-coop", hVidWnd, (unsigned)paintCoop, d3dpp.Windowed);
@@ -2848,7 +2876,8 @@ static int dx9AltPaint(int bValidate)
 		nAltTraceCoop = (unsigned)paintCoop; bAltTraceCoopKnown = true;
 		previous = paintCoop;
 	}
-	if (paintCoop) {	// We've lost control of the screen
+	if (FAILED(paintCoop) || paintCoop == S_PRESENT_MODE_CHANGED) {	// We've lost control of the screen
+		if (paintCoop == D3DERR_DEVICEHUNG || paintCoop == D3DERR_DEVICELOST || paintCoop == D3DERR_DEVICENOTRESET || paintCoop == S_PRESENT_MODE_CHANGED) bAltNeedReset = true;
 		return 1;
 	}
 
@@ -2899,6 +2928,15 @@ static int dx9AltPaint(int bValidate)
 			InfiniteVideoTraceDeviceEvent("present-result", hVidWnd, nAltTraceCoop, bAltTraceCoopKnown, (unsigned)presentResult, true);
 		nAltTracePresent = (unsigned)presentResult; bAltTracePresentKnown = true;
 		previous = presentResult;
+	}
+
+	if (presentResult == D3DERR_DEVICELOST || presentResult == D3DERR_DEVICEHUNG || presentResult == D3DERR_DEVICENOTRESET || presentResult == S_PRESENT_MODE_CHANGED) {
+		if (!bAltNeedReset) InfiniteLog("video: DX9 Alt Present 0x%08x; scheduling device reset", (unsigned int)presentResult);
+		bAltNeedReset = true;
+	} else if (presentResult == D3DERR_DEVICEREMOVED && !bAltDeviceRemovedPosted) {
+		bAltDeviceRemovedPosted = true;
+		InfiniteLog("video: DX9 Alt Present D3DERR_DEVICEREMOVED; requesting video reinit");
+		if (hScrnWnd) PostMessage(hScrnWnd, WM_APP + 0, 0, 0);
 	}
 
 	return 0;

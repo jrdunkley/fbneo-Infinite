@@ -1,11 +1,17 @@
 {
   "passed": true,
+  "runtime_qualified": true,
+  "release": "1.2",
+  "timing_version": "0x20261229",
+  "verified_date": "2026-12-29",
+  "source_input_fingerprint": "8c240292febab72643841f80fe351cb363425a1b7c0009f45961ef01531d773a",
   "builds": {
     "x86": {
       "arch": "x86",
       "executable": "build/x86/fbneo-Infinite.exe",
-      "sha256": "ed79219384da6f8de137a89a862b44f8791a52786443ec6e48eaaa56a27988e7",
-      "bytes": 55117312,
+      "sha256": "602cac39dae5d0bab605c8b25dc29ec55f444ca22840dffcbf3d63cb00948fc8",
+      "bytes": 66297758,
+      "large_address_aware": true,
       "tools": {
         "make": "GNU Make 4.4.1",
         "gcc": "gcc.EXE (GCC) 16.2.0",
@@ -32,8 +38,9 @@
     "x64": {
       "arch": "x64",
       "executable": "build/x64/fbneo-Infinite.exe",
-      "sha256": "a5695cbee3c2b950548000c69fd66f583a6f40a545417f2be6350bc536712d5c",
-      "bytes": 60767232,
+      "sha256": "42a1f8eda1f155419c9d1eea873417dca85d316b7b6f3b4cc7b8330610818f06",
+      "bytes": 72231127,
+      "large_address_aware": true,
       "tools": {
         "make": "GNU Make 4.4.1",
         "gcc": "gcc.EXE (GCC) 16.2.0",
@@ -60,119 +67,61 @@
   },
   "tests": {
     "x86": {
-      "boot": {
+      "stock_sfiii3nr1": {
         "passed": true,
-        "evidence_sha256": "d6fde3f3b4b490b62a3fb9b51bc13fa3149609d8bc6bd89dbb03b53975b0b54a",
         "cases": [
-          "default",
-          "explicit",
-          "no_shader",
-          "legacy",
-          "other_driver"
+          "default_25mhz",
+          "clock_24mhz",
+          "standard_timing"
         ],
-        "frames": 18360,
-        "default_timing_equals_explicit": true,
-        "shader_on_off_core_state_equal": true,
+        "frames_per_case": 1500,
+        "default_25mhz_ram_sha256": "93985751e18990d30763a279f5dc260fdd048325787a41a505208157f954ef45",
+        "clock_24mhz_ram_sha256": "a6fceb96a4aebdc478254cacc8126c86bdc053a2083289397596edbf67088c8d",
+        "standard_timing_ram_sha256": "06552256d8989d866ff7ca730f47a7431734b7e1d43f1b9700de1ac7447ff736",
         "save_load_continuation_exact": true,
-        "legacy_override_and_other_driver_exclusion": true,
+        "dx9_alt_active": true,
+        "xaudio2_active": true,
+        "hardfx_lola_1084s_loaded": true,
         "no_app_local_dlls": true
-      },
-      "hardfx": {
-        "passed": true,
-        "evidence_sha256": "1fc9e9735683981a9febc2d291f3e59792653cb659a28c6bd34435591e706523",
-        "shader_selections": 15,
-        "device_resets": 15,
-        "core_state_equal": true
-      },
-      "first_run_from_zip": {
-        "passed": true,
-        "evidence_sha256": "429e742829337691398a60ba31f92df0ed07134a7158a6af5d802ed14457fdf7",
-        "licence_notice_answered": [
-          "shown",
-          "ticked",
-          "accepted"
-        ],
-        "first_start_seconds": 53.7,
-        "game_window_seconds": 2.0,
-        "defaults": {
-          "nVidSelect": "1",
-          "nVidDX9HardFX": "14",
-          "nAudSelect": "1",
-          "nAudSegCount": "4",
-          "bVidDX9WinFullscreen": "0",
-          "bSkipStartupCheck": "0"
-        },
-        "board_timing": true,
-        "audio_frames": 1208,
-        "audio_dropped": 0
       }
     },
     "x64": {
-      "boot": {
+      "stock_sfiii3nr1": {
         "passed": true,
-        "evidence_sha256": "1b3b3afec9d9ca4a9609925b05f6bd1ecdc0936ed8940b1926d6d333869b7606",
         "cases": [
-          "default",
-          "explicit",
-          "no_shader",
-          "legacy",
-          "other_driver"
+          "default_25mhz",
+          "clock_24mhz",
+          "standard_timing"
         ],
-        "frames": 18360,
-        "default_timing_equals_explicit": true,
-        "shader_on_off_core_state_equal": true,
+        "frames_per_case": 1500,
+        "default_25mhz_ram_sha256": "93985751e18990d30763a279f5dc260fdd048325787a41a505208157f954ef45",
+        "clock_24mhz_ram_sha256": "a6fceb96a4aebdc478254cacc8126c86bdc053a2083289397596edbf67088c8d",
+        "standard_timing_ram_sha256": "06552256d8989d866ff7ca730f47a7431734b7e1d43f1b9700de1ac7447ff736",
         "save_load_continuation_exact": true,
-        "legacy_override_and_other_driver_exclusion": true,
+        "dx9_alt_active": true,
+        "xaudio2_active": true,
+        "hardfx_lola_1084s_loaded": true,
         "no_app_local_dlls": true
-      },
-      "hardfx": {
-        "passed": true,
-        "evidence_sha256": "7da60963d406919acfd933b1efb15dd4947b4cdb41f331cb48be93c8db52a97f",
-        "shader_selections": 15,
-        "device_resets": 15,
-        "core_state_equal": true
-      },
-      "first_run_from_zip": {
-        "passed": true,
-        "evidence_sha256": "ac83773771da4e15cdd64850ced8aeec4102fb52fb84ed25c7e6eb3935679751",
-        "licence_notice_answered": [
-          "shown",
-          "ticked",
-          "accepted"
-        ],
-        "first_start_seconds": 53.8,
-        "game_window_seconds": 2.0,
-        "defaults": {
-          "nVidSelect": "2",
-          "nVidDX9HardFX": "14",
-          "nAudSelect": "1",
-          "nAudSegCount": "4",
-          "bVidDX9WinFullscreen": "0",
-          "bSkipStartupCheck": "0"
-        },
-        "board_timing": true,
-        "audio_frames": 1212,
-        "audio_dropped": 0
       }
+    },
+    "cross_arch_parity": {
+      "passed": true,
+      "x86_equals_x64": {
+        "default_25mhz": true,
+        "clock_24mhz": true,
+        "standard_timing": true
+      },
+      "distinct_25mhz_vs_24mhz": true,
+      "distinct_25mhz_vs_standard": true
     }
   },
-  "source_input_fingerprint": "aeca9f70ad7f29173d4d512524c77229ca79927f9aa8d4817dc0a2ccab25ef5a",
-  "emulator_source_bytes_unchanged": true,
   "upstream_licence_preserved": true,
   "shader_runtime_bytes_unchanged": true,
-  "source_changes": [
-    ".gitignore",
-    "LICENSE.md",
-    "makefile.mingw",
-    "README.md",
-    "src/dep/generated/build_details.h"
-  ],
   "limitations": [
-    "Local Windows validation; GitHub Actions runs only the source checks.",
+    "Local Windows validation against stock sfiii3nr1 + sfiii3; GitHub Actions runs only the source checks.",
     "No online-session or external replay compatibility claim; no GGPO runtime is included.",
-    "No native Linux/macOS binaries and no physical input, display or audio latency measurements.",
-    "On the first start FBNeo builds its game list (about one minute) before the main window opens."
+    "No native Linux/macOS binaries and no physical input, display, or audio latency measurements.",
+    "On the first interactive start FBNeo builds its game list (about one minute) before the main window opens."
   ],
-  "published": false,
-  "release": "1.07b"
+  "published": false
 }

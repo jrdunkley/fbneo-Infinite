@@ -39,6 +39,99 @@ static bool bSkipPerfmonUpdates = false;
 static int nRollbackFrames = 0;
 static int nRollbackCount = 0;
 static bool bQuarkStateSaved = false;
+// Netcode freeze/disconnect watchdog: ggponet-original.dll has no UDP inactivity timeout
+// and Transport.cs masks WSAECONNRESET on loopback. Warn on stall and exit cleanly on timeout.
+static DWORD dwQuarkConnectStart = 0;
+static DWORD dwQuarkStallStart = 0;
+static DWORD dwQuarkLastNotice = 0;
+static DWORD dwQuarkDisconnectAt = 0;
+static bool bQuarkPeerDisconnected = false;
+static bool bQuarkTimeoutPosted = false;
+static bool bQuarkStallLogged = false;
+static bool bQuarkSyncTest = false;
+static DWORD nQuarkTimeoutMs = 15000;
+static DWORD nQuarkConnectTimeoutMs = 35000;
+
+// T-1191: peer clock balance. Fightcade's client levels the two peers' frame clocks; the public fightcade-fbneo
+// source this glue was ported from does not have that part, so one peer stayed frames ahead and took every deep
+// rollback. This reproduces what its client does, with the same constants; our notes hold the analysis of
+// its program that it was written from. On every frame that is not a rollback's, the difference
+// local_frames_behind - remote_frames_behind enters a ring of 90 (zero at start, the sum always divided by 90);
+// half the mean, in thousandths of a frame, is the rift (> 0 = this peer is behind). Past one frame, and no
+// more than once a second, it is clamped to five frames and a third of it goes to RunAdjustRift (run.cpp).
+// Only pacing changes: every frame still passes through GGPO, so the two peers' states stay equal.
+// INFINITE_RIFT_BALANCE=0 is a proof's switch (off = the loop as before); INFINITE_RIFT_LOG=1 logs every action.
+extern void RunAdjustRift(int nMilliFrames);
+#define QUARK_RIFT_SAMPLES 90
+#define QUARK_RIFT_WARMUP 240				// frames of a session before the backend's figures are taken (below)
+static int nQuarkRiftSample[QUARK_RIFT_SAMPLES];
+static int nQuarkRiftIndex = 0;
+static DWORD nQuarkRiftLast = 0;
+static bool bQuarkRiftActed = false;
+static int nQuarkRiftFrames = 0;
+static int nQuarkRiftBalance = -1, nQuarkRiftLogAll = 0;	// -1: environment not read yet
+static int nQuarkRiftWaits = 0, nQuarkRiftSkips = 0, nQuarkRiftWaitMf = 0, nQuarkRiftSkipFrames = 0, nQuarkRiftLastMf = 0, nQuarkRiftRefused = 0;
+
+void QuarkRiftReset()
+{
+	memset(nQuarkRiftSample, 0, sizeof(nQuarkRiftSample));
+	nQuarkRiftIndex = 0;
+	nQuarkRiftLast = 0;
+	bQuarkRiftActed = false;
+	nQuarkRiftFrames = 0;
+}
+
+static void QuarkRiftBalance(const GGPONetworkStats &stats)
+{
+	if (nQuarkRiftBalance < 0) {
+		const char *off = getenv("INFINITE_RIFT_BALANCE"), *all = getenv("INFINITE_RIFT_LOG");
+		nQuarkRiftBalance = (off && off[0] == '0') ? 0 : 1;
+		nQuarkRiftLogAll = (all && all[0] == '1') ? 1 : 0;
+		InfiniteLog("quark: rift balance %s", nQuarkRiftBalance ? "on" : "OFF (INFINITE_RIFT_BALANCE=0)");
+	}
+
+	// One difference from Fightcade. The backend's figures are not real at the start of a session: until its
+	// first reply from the peer its ping reads whatever its memory held and its own frame count follows it
+	// (seen: +582203, -244838), and the peer's count, which arrives about once a second, was worked out the same
+	// way on the other side (seen: -97 against a true 12, until frame 105-116). Fightcade takes those into the
+	// ring, and both peers then "catch up" at once in their first seconds. Here the first four seconds of a
+	// session give no sample, and after them a sample no session can produce is left out.
+	const int local = stats.timesync.local_frames_behind, remote = stats.timesync.remote_frames_behind;
+	if (nQuarkRiftFrames < QUARK_RIFT_WARMUP) {
+		nQuarkRiftFrames++;
+		return;
+	}
+	if (stats.network.ping < 0 || stats.network.ping > 5000 || local < -120 || local > 120 || remote < -120 || remote > 120) {
+		nQuarkRiftRefused++;
+		return;
+	}
+
+	nQuarkRiftSample[nQuarkRiftIndex] = local - remote;
+	nQuarkRiftIndex = (nQuarkRiftIndex + 1) % QUARK_RIFT_SAMPLES;
+
+	float sum = 0.0f;
+	for (int i = 0; i < QUARK_RIFT_SAMPLES; i++) sum += (float)nQuarkRiftSample[i];
+	int rift = (int)(sum / 90.0f * 1000.0f * 0.5f);
+	nQuarkRiftLastMf = rift;
+
+	if (rift >= -1000 && rift <= 1000) return;
+	const DWORD now = timeGetTime();
+	if (bQuarkRiftActed && (DWORD)(now - nQuarkRiftLast) <= 1000) return;
+	if (!nQuarkRiftBalance) return;
+
+	if (rift < -5000) rift = -5000;
+	if (rift > 5000) rift = 5000;
+	const int arg = -rift / 3;
+	RunAdjustRift(arg);
+	nQuarkRiftLast = now;
+	bQuarkRiftActed = true;
+
+	if (arg >= 0) { nQuarkRiftWaits++; nQuarkRiftWaitMf += arg; }
+	else { nQuarkRiftSkips++; nQuarkRiftSkipFrames += (-arg * 2) / 1000; }
+	if (nQuarkRiftLogAll || nQuarkRiftWaits + nQuarkRiftSkips <= 4) {
+		InfiniteLog("quark: rift %d mf at frame %d -> %s %d", rift, nFramesEmulated, arg >= 0 ? "wait, mf" : "catch up, frames", arg >= 0 ? arg : (-arg * 2) / 1000);
+	}
+}
 
 
 static const int ggpo_state_header_size = 6 * sizeof(int);
@@ -142,6 +235,73 @@ int NetworkInitInput()
 	return 0;
 }
 
+static void QuarkStatus(const TCHAR *text);
+static void QuarkRequestCleanClose(const char *reason, DWORD elapsedMs)
+{
+    if (bQuarkTimeoutPosted) return;
+    bQuarkTimeoutPosted = true;
+    QuarkLog("quark: %s (%lu ms, frame %d); posting WM_CLOSE", reason, (unsigned long)elapsedMs, nFramesEmulated);
+    if (hScrnWnd) PostMessage(hScrnWnd, WM_CLOSE, 0, 0);
+}
+
+static bool QuarkWatchdogDisabled()
+{
+    if (bQuarkSyncTest) return true;
+    const char *crew = getenv("INFINITE_CREW_CONTROL_DIR");
+    return crew != NULL && crew[0] != '\0';
+}
+
+static void QuarkWatchdogOnInput(bool ok)
+{
+    if (QuarkWatchdogDisabled()) return;
+    const DWORD now = timeGetTime();
+    if (ok) {
+        if (bQuarkStallLogged) {
+            QuarkLog("quark: peer recovered after %lu ms at frame %d", (unsigned long)(now - dwQuarkStallStart), nFramesEmulated);
+            QuarkStatus(_T("Connection restored"));
+        }
+        dwQuarkStallStart = 0;
+        dwQuarkLastNotice = 0;
+        bQuarkStallLogged = false;
+        if (bQuarkPeerDisconnected && (DWORD)(now - dwQuarkDisconnectAt) >= 3000) {
+            QuarkStatus(_T("Opponent disconnected"));
+            QuarkRequestCleanClose("peer disconnected", now - dwQuarkDisconnectAt);
+        }
+        return;
+    }
+    if (!bQuarkStateSaved) {
+        const DWORD waited = now - dwQuarkConnectStart;
+        if (waited >= 12000 && (dwQuarkLastNotice == 0 || (DWORD)(now - dwQuarkLastNotice) >= 4000)) {
+            dwQuarkLastNotice = now;
+            QuarkStatus(_T("Waiting for opponent to connect..."));
+        }
+        if (nQuarkConnectTimeoutMs > 0 && waited >= nQuarkConnectTimeoutMs) {
+            QuarkStatus(_T("Connection timed out"));
+            QuarkRequestCleanClose("initial sync timed out", waited);
+        }
+        return;
+    }
+    if (dwQuarkStallStart == 0) dwQuarkStallStart = now;
+    const DWORD stalled = now - dwQuarkStallStart;
+    if (bQuarkPeerDisconnected && stalled >= 2000) {
+        QuarkStatus(_T("Opponent disconnected"));
+        QuarkRequestCleanClose("peer disconnected while stalled", stalled);
+        return;
+    }
+    if (stalled >= 2500 && (dwQuarkLastNotice == 0 || (DWORD)(now - dwQuarkLastNotice) >= 2000)) {
+        if (!bQuarkStallLogged) {
+            bQuarkStallLogged = true;
+            QuarkLog("quark: peer stalled at prediction barrier (%lu ms, frame %d)", (unsigned long)stalled, nFramesEmulated);
+        }
+        dwQuarkLastNotice = now;
+        QuarkStatus(_T("Connection interrupted - waiting for opponent..."));
+    }
+    if (nQuarkTimeoutMs > 0 && stalled >= nQuarkTimeoutMs) {
+        QuarkStatus(_T("Opponent timed out - ending match"));
+        QuarkRequestCleanClose("peer stall timed out", stalled);
+    }
+}
+
 static bool QuarkGetInput(void *values, int size, int players)
 {
     if (!ggpo) return false;
@@ -153,7 +313,11 @@ static bool QuarkGetInput(void *values, int size, int players)
         (BurnDrvGetHardwareCode() & 0x7f000000) == HARDWARE_PREFIX_CPS3) {
         memset(values, 0, size);
     }
-    if (!Ggpo.synchronize_input(ggpo, values, size, players)) return false;
+    if (!Ggpo.synchronize_input(ggpo, values, size, players)) {
+        QuarkWatchdogOnInput(false);
+        return false;
+    }
+    QuarkWatchdogOnInput(true);
     if (!bQuarkStateSaved) {
         Ggpo.advance_frame(ggpo);
         QuarkLog("quark: established neutral frame zero before emulation");
@@ -358,11 +522,32 @@ static bool __cdecl ggpo_on_event_callback(GGPOEvent *info)
 			QuarkSendChatCmd(temp, 'V');
 			break;
 		}
-		case GGPO_EVENTCODE_DISCONNECTED_FROM_PEER:		QuarkStatus(_T("Disconnected from Peer")); QuarkLog("quark: peer disconnected"); break;
+		case GGPO_EVENTCODE_DISCONNECTED_FROM_PEER:		bQuarkPeerDisconnected = true; dwQuarkDisconnectAt = timeGetTime(); QuarkStatus(_T("Disconnected from Peer")); QuarkLog("quark: peer disconnected"); break;
 		default:
 			break;
 	}
 	return true;
+}
+
+static bool InfiniteValidEntryStateRel(const char *raw, char *out, size_t outCap)
+{
+	if (!raw || !raw[0] || !out || outCap < 16) return false;
+	size_t len = strlen(raw);
+	if (len == 0 || len >= 200 || len >= outCap) return false;
+	if (raw[0] == '\\' || raw[0] == '/') return false;
+	for (size_t i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)raw[i];
+		bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+			|| c == '_' || c == '-' || c == '.' || c == '\\' || c == '/';
+		if (!ok) return false;
+		out[i] = (c == '/') ? '\\' : (char)c;
+	}
+	out[len] = 0;
+	if (strstr(out, "..") != NULL || strstr(out, "\\\\") != NULL) return false;
+	bool prefixOk = (_strnicmp(out, "modes\\", 6) == 0 && len > 9)
+		|| (_strnicmp(out, "savestates\\", 11) == 0 && len > 14);
+	bool suffixOk = (len > 3 && _stricmp(out + len - 3, ".fs") == 0);
+	return prefixOk && suffixOk;
 }
 
 static bool __cdecl ggpo_begin_game_callback(char *name)
@@ -376,8 +561,22 @@ static bool __cdecl ggpo_begin_game_callback(char *name)
 	ANSIToTCHAR(name, tname, MAX_PATH);
 	QuarkLog("quark: begin_game %s", name);
 
-	// regular savestate (freeplay, event mode, etc.)
-	_stprintf(tfilename, _T("savestates\\%s_fbneo.fs"), tname);
+	// Optional relative entry state override for shared-folder modes (e.g. modes\to99_entry.fs).
+	char envRaw[256] = {0};
+	char envNorm[256] = {0};
+	DWORD envLen = GetEnvironmentVariableA("INFINITE_ENTRY_STATE", envRaw, (DWORD)sizeof(envRaw));
+	bool customEntry = false;
+	if (envLen > 0 && envLen < sizeof(envRaw)) {
+		if (!InfiniteValidEntryStateRel(envRaw, envNorm, sizeof(envNorm))) {
+			QuarkLog("quark: rejected invalid INFINITE_ENTRY_STATE '%s'", envRaw);
+			return false;
+		}
+		ANSIToTCHAR(envNorm, tfilename, MAX_PATH);
+		customEntry = true;
+	} else {
+		// regular savestate (freeplay, event mode, etc.)
+		_stprintf(tfilename, _T("savestates\\%s_fbneo.fs"), tname);
+	}
 	HANDLE hFind = FindFirstFile(tfilename, &fd);
 	if (hFind != INVALID_HANDLE_VALUE) {
 		FindClose(hFind);
@@ -387,6 +586,10 @@ static bool __cdecl ggpo_begin_game_callback(char *name)
 		// Rebuild the packed network input layout after the session is active.
 		if (nRet == 0) NetworkInitInput();
 		return nRet == 0;
+	}
+	if (customEntry) {
+		QuarkLog("quark: missing INFINITE_ENTRY_STATE %s", envNorm);
+		return false;
 	}
 
 	// no savestate
@@ -602,6 +805,66 @@ static void __cdecl ggpo_free_buffer_callback(void *buffer)
 	quarkSnapshotPool.Release(buffer);
 }
 
+// T-1191: run-ahead in a session (run.cpp, a settled frame). The state its speculative frames start from is kept as a
+// correction's is, in the page store: the scan is the same (run-ahead's own flag, ACB_RUNAHEAD, is read by nothing in the
+// CPS3 driver, its sound or the SH-2), and character RAM costs only the pages those frames write. Taken after GGPO's
+// last call of the frame and given back before its next, so GGPO never sees it. Where pages are not available
+// (switched off, no board timing, an older bridge, no memory) the caller takes the full state as before.
+static unsigned char *quarkRunAheadState;
+static int quarkRunAheadLength;
+static unsigned long long quarkRunAheadFull;
+
+#ifdef INFINITE_CRAM_CRC_QA
+// Proof build only: the complete state as the full path's scan reads it, at the save and again after the load.
+static unsigned char *QuarkRunAheadFullState()
+{
+	unsigned char *full = (unsigned char *)malloc(nQuarkPayloadSize);
+	if (!full) ExitProcess(197);
+	gAcbScanStart = gAcbScanPointer = (char *)full;
+	auto previous = BurnAcb;
+	BurnAcb = QuarkReadAcb;
+	BurnAreaScan(ACB_FULLSCAN | ACB_READ | ACB_RUNAHEAD, NULL);
+	BurnAcb = previous;
+	if (nQuarkScanError || gAcbScanPointer - gAcbScanStart != nQuarkPayloadSize) ExitProcess(198);
+	return full;
+}
+static unsigned char *quarkRunAheadProof;
+static unsigned long long quarkRunAheadProofs;
+#endif
+
+bool QuarkRunAheadSave()
+{
+	if (!QuarkStateLayout() || !QuarkTrySavePages(&quarkRunAheadState, &quarkRunAheadLength, NULL)) {
+		quarkRunAheadState = NULL;
+		quarkRunAheadFull++;
+		return false;
+	}
+#ifdef INFINITE_CRAM_CRC_QA
+	quarkRunAheadProof = QuarkRunAheadFullState();
+#endif
+	return true;
+}
+
+bool QuarkRunAheadLoad()
+{
+	unsigned char *state = quarkRunAheadState;
+	if (!state) return false;
+	quarkRunAheadState = NULL;
+	// Its layout, timing and driver were the running ones a few frames ago. Were it refused all the same, the session
+	// could only go on from a guessed frame, away from the peer: stop, as a partial load does.
+	if (!QuarkStateLayout() || !QuarkLoadPages(QuarkPageFind(state), quarkRunAheadLength, true)) {
+		QuarkLog("quark: run-ahead state refused");
+		ExitProcess(196);
+	}
+#ifdef INFINITE_CRAM_CRC_QA
+	unsigned char *now = QuarkRunAheadFullState();
+	if (memcmp(now, quarkRunAheadProof, nQuarkPayloadSize)) { QuarkLog("quark: run-ahead state NOT restored"); ExitProcess(199); }
+	free(now); free(quarkRunAheadProof); quarkRunAheadProof = NULL; quarkRunAheadProofs++;
+#endif
+	ggpo_free_buffer_callback(state);
+	return true;
+}
+
 static void QuarkReleaseClosedSessionBuffers()
 {
 	// Only after close_session returns (or session creation fails). The bundled
@@ -633,6 +896,15 @@ INT32 QuarkInit(const TCHAR *tconnect)
 	int delay = 0, ranked = 0, frames = 0, player = 0, localPort = 0, remotePort = 0;
 
 	bQuarkStateSaved = false;
+	dwQuarkConnectStart = timeGetTime();
+	dwQuarkStallStart = dwQuarkLastNotice = dwQuarkDisconnectAt = 0;
+	bQuarkPeerDisconnected = bQuarkTimeoutPosted = bQuarkStallLogged = bQuarkSyncTest = false;
+	nQuarkTimeoutMs = 15000;
+	nQuarkConnectTimeoutMs = 35000;
+	if (const char *t = getenv("INFINITE_PEER_TIMEOUT_MS")) { int v = atoi(t); nQuarkTimeoutMs = v >= 0 ? (DWORD)v : 15000; }
+	if (const char *t = getenv("INFINITE_CONNECT_TIMEOUT_MS")) { int v = atoi(t); nQuarkConnectTimeoutMs = v >= 0 ? (DWORD)v : 35000; }
+	QuarkRiftReset();
+	nQuarkRiftWaits = nQuarkRiftSkips = nQuarkRiftWaitMf = nQuarkRiftSkipFrames = nQuarkRiftLastMf = nQuarkRiftRefused = 0;
 
 	kNetVersion = INFINITE_NET_VERSION;
 	kNetGame = 1;
@@ -679,6 +951,7 @@ INT32 QuarkInit(const TCHAR *tconnect)
 			return 1;
 		}
 		kNetLua = 1;
+		bQuarkSyncTest = true;
 		QuarkLog("quark: synctest %s frames %d", game, frames);
 		ggpo = Ggpo.start_synctest(&cb, game, frames);
 	}
@@ -700,6 +973,15 @@ void QuarkEnd()
 {
 	if (!bInfiniteQuark) { QuarkReleaseClosedSessionBuffers(); return; }
 	QuarkLog("quark: end (rollbacks %d, rollback frames %d)", nRollbackCount, nRollbackFrames);
+	QuarkLog("quark: rift balance waits %d (%d mf), catch-ups %d (%d frames), last rift %d mf, samples refused %d", nQuarkRiftWaits, nQuarkRiftWaitMf,
+		nQuarkRiftSkips, nQuarkRiftSkipFrames, nQuarkRiftLastMf, nQuarkRiftRefused);
+	QuarkRiftReset();
+	if (quarkPageRunAheadSaves || quarkRunAheadFull) {
+		QuarkLog("quark: run-ahead states in pages %llu, given back %llu, in full %llu", quarkPageRunAheadSaves, quarkPageRunAheadLoads, quarkRunAheadFull);
+#ifdef INFINITE_CRAM_CRC_QA
+		QuarkLog("quark: run-ahead states proven byte for byte %llu", quarkRunAheadProofs);
+#endif
+	}
 	Ggpo.close_session(ggpo);
 	QuarkReleaseClosedSessionBuffers();
 	QuarkLog("quark: snapshot pool allocations %llu reuse %llu failures %llu peak outstanding %llu peak pooled %llu peak total %llu outstanding %llu pooled %llu",
@@ -722,7 +1004,11 @@ bool QuarkIncrementFrame()
 
 	if (!bSkipPerfmonUpdates) {
 		GGPONetworkStats stats;
+		memset(&stats, 0, sizeof(stats));			// a backend that reports nothing must read as level
 		Ggpo.get_stats(ggpo, &stats);
+		if (!kNetSpectator) {
+			QuarkRiftBalance(stats);
+		}
 	}
 
 	return true;

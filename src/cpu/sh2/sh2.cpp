@@ -258,6 +258,7 @@ static void Sh2SkipBoundary()
 		// fields must repeat, and neither external writes nor multiply may be
 		// pending. The existing RAM/IRQ/timer/ROM-identity proof still applies.
 		if (boardTiming.version && (boardTiming.write_pending || boardTiming.read_pending || boardTiming.multiply_pending ||
+			(boardTiming.reserved[0] & BT_LAST_RD) ||
 			memcmp(&boardTiming,&skipBoardKey,sizeof boardTiming))) ok=0;
 
 		// A byte's value at the previous arrival is the old value of its first logged write.
@@ -999,6 +1000,7 @@ SH2_INLINE void sh2_exception(/*const char *message,*/ int irqline)
 	/* fetch PC */
 	sh2->pc = RL( sh2->vbr + vector * 4 );
 	change_pc(sh2->pc & AM);
+	BoardBranchDelayed();
 	boardException = false;
 }
 
@@ -1146,6 +1148,7 @@ SH2_INLINE void BF(UINT32 d)
 {
 	if ((sh2->sr & T) == 0)
 	{
+		BoardBranchTaken((sh2->pc - 2) & AM);
 		INT32 disp = ((INT32)d << 24) >> 24;
 		sh2->pc = sh2->ea = sh2->pc + disp * 2 + 2;
 		change_pc(sh2->pc & AM);
@@ -1162,6 +1165,7 @@ SH2_INLINE void BFS(UINT32 d)
 {
 	if ((sh2->sr & T) == 0)
 	{
+		BoardBranchDelayed();
 		INT32 disp = ((INT32)d << 24) >> 24;
 		sh2->delay = sh2->pc;
 		sh2->pc = sh2->ea = sh2->pc + disp * 2 + 2;
@@ -1192,6 +1196,7 @@ SH2_INLINE void BRA(UINT32 d)
 		}
 	}
 #endif
+	BoardBranchDelayed();
 	sh2->delay = sh2->pc;
 	sh2->pc = sh2->ea = sh2->pc + disp * 2 + 2;
 	sh2->sh2_icount--;
@@ -1204,6 +1209,7 @@ SH2_INLINE void BRA(UINT32 d)
  */
 SH2_INLINE void BRAF(UINT32 m)
 {
+	BoardBranchDelayed();
 	sh2->delay = sh2->pc;
 	sh2->pc += sh2->r[m] + 2;
 	sh2->sh2_icount--;
@@ -1218,6 +1224,7 @@ SH2_INLINE void BSR(UINT32 d)
 {
 	INT32 disp = ((INT32)d << 20) >> 20;
 
+	BoardBranchDelayed();
 	sh2->pr = sh2->pc + 2;
 	sh2->delay = sh2->pc;
 	sh2->pc = sh2->ea = sh2->pc + disp * 2 + 2;
@@ -1231,6 +1238,7 @@ SH2_INLINE void BSR(UINT32 d)
  */
 SH2_INLINE void BSRF(UINT32 m)
 {
+	BoardBranchDelayed();
 	sh2->pr = sh2->pc + 2;
 	sh2->delay = sh2->pc;
 	sh2->pc += sh2->r[m] + 2;
@@ -1246,6 +1254,7 @@ SH2_INLINE void BT(UINT32 d)
 {
 	if ((sh2->sr & T) != 0)
 	{
+		BoardBranchTaken((sh2->pc - 2) & AM);
 		INT32 disp = ((INT32)d << 24) >> 24;
 		sh2->pc = sh2->ea = sh2->pc + disp * 2 + 2;
 		change_pc(sh2->pc & AM);
@@ -1262,6 +1271,7 @@ SH2_INLINE void BTS(UINT32 d)
 {
 	if ((sh2->sr & T) != 0)
 	{
+		BoardBranchDelayed();
 		INT32 disp = ((INT32)d << 24) >> 24;
 		sh2->delay = sh2->pc;
 		sh2->pc = sh2->ea = sh2->pc + disp * 2 + 2;
@@ -1666,13 +1676,17 @@ SH2_INLINE void EXTUW(UINT32 m, UINT32 n)
 /*  JMP     @Rm */
 SH2_INLINE void JMP(UINT32 m)
 {
+	BoardBranchDelayed();
 	sh2->delay = sh2->pc;
 	sh2->pc = sh2->ea = sh2->r[m];
+	// Two states, as every delayed branch (sh7604.pdf p. 55). Board timing only: other callers keep the old count.
+	if (boardTiming.version) { sh2->sh2_icount--; sh2->sh2_total_cycles += 1; }
 }
 
 /*  JSR     @Rm */
 SH2_INLINE void JSR(UINT32 m)
 {
+	BoardBranchDelayed();
 	sh2->delay = sh2->pc;
 	sh2->pr = sh2->pc + 2;
 	sh2->pc = sh2->ea = sh2->r[m];
@@ -2292,6 +2306,7 @@ SH2_INLINE void ROTR(UINT32 n)
 /*  RTE */
 SH2_INLINE void RTE(void)
 {
+	BoardBranchDelayed();
 	sh2->ea = sh2->r[15];
 	sh2->delay = sh2->pc;
 	sh2->pc = RL( sh2->ea );
@@ -2307,6 +2322,7 @@ SH2_INLINE void RTE(void)
 /*  RTS */
 SH2_INLINE void RTS(void)
 {
+	BoardBranchDelayed();
 	sh2->delay = sh2->pc;
 	sh2->pc = sh2->ea = sh2->pr;
 	sh2->sh2_icount--;
@@ -2587,6 +2603,7 @@ SH2_INLINE void TRAPA(UINT32 i)
 
 	sh2->pc = RL( sh2->ea );
 	change_pc(sh2->pc & AM);
+	BoardBranchDelayed();
 
 	sh2->sh2_icount -= 7;
 	sh2->sh2_total_cycles += 7;
@@ -3403,7 +3420,15 @@ static void sh2_internal_w(UINT32 offset, UINT32 data, UINT32 mem_mask)
 		// Standby and cache
 	case 0x24: // SBYCR, CCR
 		if (boardTiming.version) {
-			if (sh2->m[0x24] & 0x1000) BoardPurge();
+			if (sh2->m[0x24] & 0x1000) {
+				const UINT32 ccr = (sh2->m[0x24] >> 8) & 0xffu;
+				// H4 (sh7604.pdf Fig. 8.12): CP=1 while CE=1 or executed from cached space (PC>>29==0) is ignored on silicon.
+				if ((ccr & 0x01u) || ((sh2->ppc >> 29) == 0u)) {
+					if (bpWrite) bpWrite(0xfffffe92u, -2);
+				} else {
+					BoardPurge();
+				}
+			}
 			sh2->m[0x24] &= ~0x3000; // CP is self-clearing; bit 5 reserved.
 		}
 		break;
@@ -3584,7 +3609,7 @@ int Sh2Run(int cycles)
 		if (pSh2Ext->suspend == 0) {
 			UINT16 opcode;
 			if (boardTiming.version) BoardQuiesce();
-			if (idleSkipOn && !sh2->delay && (sh2->pc & AM) == idleSkip.pc && sh2->r[idleSkip.reg] == idleSkip.reg_value) Sh2SkipBoundary();
+			if (idleSkipOn && !sh2->delay && (sh2->pc & AM) == idleSkip.pc && sh2->r[idleSkip.reg] == idleSkip.reg_value) { Sh2SkipBoundary(); if (boardTiming.version) BoardQuiesce(); }
 			if (skipArmed) skipCurPC = sh2->delay ? sh2->delay & AM : sh2->pc & AM;
 			if (instructionHook) instructionHook(sh2->delay ? sh2->delay & AM : sh2->pc & AM);
 
@@ -3714,6 +3739,11 @@ void Sh2SetIRQLine(const int line, const int state)
 	}
 }
 
+unsigned int Sh2GetPR() { return sh2->pr; }   /* lane E 12-17: the board model's trace (diagnostic) */
+unsigned int Sh2GetR15() { return sh2->r[15]; }
+unsigned int Sh2GetSR() { return sh2->sr; }                           /* (12-24) the board log's EARLY STATUS check */
+unsigned int Sh2OpUses(unsigned short op) { return BoardUses(op); }   /* the registers an instruction reads, one bit each */
+
 unsigned int Sh2GetPC(int)
 {
 #if defined FBNEO_DEBUG
@@ -3757,6 +3787,11 @@ INT32 Sh2TotalCycles()
 #endif
 
 	return sh2->sh2_total_cycles;
+}
+
+UINT32 Sh2GetBusCycles()
+{
+	return sh2_GetTotalCycles();
 }
 
 void Sh2NewFrame()

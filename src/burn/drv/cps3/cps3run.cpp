@@ -27,7 +27,7 @@ Port to FBA by OopsWare
 // suspension (spin), 3 = spin semantics with exact idle-period skips (sfiii3 990512 scheduler).
 // Presentation: 0 = the sprite list and video registers latched by the VBlank sprite-list DMA (the ROM triggers it
 // at 0613696C; MAME and upstream draw that copy, which reaches the screen one frame after the board shows it:
-// research/input_latency_public_20261016/PIPELINE_ACCOUNTING.md); 1 = Fightcade's live sprite RAM with the
+// our notes); 1 = Fightcade's live sprite RAM with the
 // registers the previous handler wrote (board timing, layers one frame behind sprites); 2 = live sprite RAM with
 // the registers the next VBlank handler will write, predicted from the ROM's RAM sources (board timing, matched
 // layers; sfiii3nr1 only, other drivers fall back to 0). Display only: SprList is in every savestate either way.
@@ -130,6 +130,21 @@ static INT32 cps_int10_cnt = 0;
 
 static INT32 cps3_gfx_width, cps3_gfx_height;
 static INT32 cps3_gfx_max_x, cps3_gfx_max_y;
+// Board, whole-picture zoom z (T-1203): down the picture the zoom's origin lies above the picture, and the two line counters do not
+// start together: picture row p shows sprite line floor((p + 19) z / 64) - 19 (panel 8 of probe 2b at five zooms, both films of 12-24)
+// and stage line floor((p + 20) z / 64) - 20 (R's S4 at z = 34 hex, Standard 17542-17582: with the sprites' origin the stage's rows
+// just past a step show the line below; 20 is also what the scroll adds to a line before it looks into the map). So in a zoomed
+// picture RamScreen's rows are PICTURE rows, each with its own two lines; across, both start at column 0.
+static INT32 bvZoomed = 0;
+// T-1427 PV LINE. Board (C11, C20, T-1206; both films of probe 2b, 2,250 cut lines, each drawn here at every limit): a picture line fetches
+// 156 tiles of 16 source pixels in the sprite list's order, 155 when three stage layers cross it; what comes later is not drawn, tile by
+// tile, a record's columns from the left of the SCREEN (mirrored records too). A record costs its columns on every line it crosses (blended,
+// stretched, off the picture alike), a stage layer that is on its width register + 1. About one line in ten stops one tile sooner on a board.
+// T-1455 Panel 7 (A1-ref, 4/4 cold & warm across 2 boards): T_max(nlay) = 159 - nlay (0..4 TM: 159/158/157/156/155 whole, cut at 160-nlay).
+#define LN_BOARD 159
+static INT32 lnLimit = 0, lnLayCost = 1, lnTile[224], lnLays[224], lnCol = 0, lnN = 0, lnY = 0, lnH = 0;
+static inline INT32 LnFull(INT32 row, INT32 col) { return lnLimit && (UINT32)row < 224 && lnTile[row] + col >= lnLimit - (lnLayCost ? lnLays[row] : 0); }
+static INT16 bvRowS[224], bvRowM[224];
 
 static INT32 nExtraCycles;
 
@@ -304,6 +319,7 @@ static void cps3_decrypt_game(void)
 
 
 #include "cram_tracking.h"
+#include "cps3_board.h"
 
 static INT32 last_normal_byte = 0;
 
@@ -357,11 +373,13 @@ static void cps3_do_char_dma( UINT32 real_source, UINT32 real_destination, UINT3
 	while (length_remaining) {
 		UINT8 current_byte = sourcedata[ real_source ];
 		real_source++;
+		bvChSrc++;
 
 		if (current_byte & 0x80) {
 			UINT8 real_byte;
 			UINT32 length_processed;
 			current_byte &= 0x7f;
+			bvChEsc++;
 
 			real_byte = sourcedata[ (chardma_table_address+current_byte*2+0) ];
 			//if (real_byte&0x80) return;
@@ -463,8 +481,175 @@ static void cps3_do_alt_char_dma(UINT32 src, UINT32 real_dest, UINT32 real_lengt
 	}
 }
 
+/* (12-17, lane E, E29) the art list's data over the upload's time (cps3_board.h, bvq): the decoders above, one source
+ * byte at a time, resumable; the entry's bytes come out exactly as cps3_do_char_dma / cps3_do_alt_char_dma / the raw
+ * copy write them at once (INFINITE_CPS3_ARTCHECK=FILE compares every list against them) */
+static UINT8 *bvChk;                    /* the check: the list decoded at once into a copy (host only, never saved) */
+static FILE *bvChkFile;
+static UINT32 bvChkList = 0xffffffffu, bvChkLists, bvChkSkipped, bvChkBad;
+
+static UINT32 BvArtBytesBy(UINT32 el, UINT32 total)   /* bytes of a list landed el clocks after its start */
+{
+	if (BvArtDur(total) <= el) return total;
+	if (BvArtDur(0) > el) return 0;
+	UINT32 lo = 0, hi = total;
+	while (hi - lo > 1) { const UINT32 mid = lo + (hi - lo) / 2; if (BvArtDur(mid) <= el) lo = mid; else hi = mid; }
+	return lo;
+}
+
+static INT32 BvArtStep(UINT32 idx, UINT32 want)        /* decode entry idx until want bytes are out; 1 = the entry ended */
+{
+	const UINT32 slot = idx % BVQ_N;
+	const UINT32 src0 = bvq.e[slot].src, dst0 = bvq.e[slot].dst, len = bvq.e[slot].len, mode = bvq.e[slot].mode;
+	const UINT32 table = bvq.e[slot].table;
+	UINT8 *rom = RomUser;
+	if (!bvq.cur) {
+		bvq.cur = 1; bvq.cSrc = src0; bvq.cDst = dst0; bvq.cRem = len; bvq.cLnb = 0;
+		bvq.cCtrl = 0; bvq.cBit = 8; bvq.cLastb = 0xfffe; bvq.cLastb2 = 0xffff;
+	}
+	INT32 done = 0;
+	if (mode == 0x00400000) {
+		const INT32 keep = last_normal_byte;
+		last_normal_byte = (INT32)bvq.cLnb;
+		INT32 rem = (INT32)bvq.cRem;
+		UINT32 s = bvq.cSrc, d = bvq.cDst;
+		while ((INT32)len - rem < (INT32)want) {
+			if (!rem) { done = 1; break; }
+			UINT8 cb = rom[s++];
+			UINT32 lp;
+			if (cb & 0x80) {
+				cb &= 0x7f;
+				lp = process_byte(rom[table + cb * 2 + 0], d, rem); rem -= lp; d += lp;
+				if (d > 0x7fffff || rem <= 0) { done = 1; break; }
+				lp = process_byte(rom[table + cb * 2 + 1], d, rem); rem -= lp; d += lp;
+				if (d > 0x7fffff || rem <= 0) { done = 1; break; }
+			} else {
+				lp = process_byte(cb, d, rem); rem -= lp; d += lp;
+				if (d > 0x7fffff || rem <= 0) { done = 1; break; }
+			}
+		}
+		bvq.cRem = (UINT32)rem; bvq.cSrc = s; bvq.cDst = d; bvq.cLnb = (UINT32)last_normal_byte;
+		last_normal_byte = keep;
+	} else if (mode == 0x00600000) {
+		const UINT16 k1 = lastb, k2 = lastb2;
+		lastb = (UINT16)bvq.cLastb; lastb2 = (UINT16)bvq.cLastb2;
+		UINT32 s = bvq.cSrc, ds = bvq.cDst, i = bvq.cBit;
+		UINT8 ctrl = (UINT8)bvq.cCtrl;
+		while (ds - dst0 < want) {
+			if (i == 8) { ctrl = rom[s++]; i = 0; }
+			UINT8 pb = rom[s];
+			if (ctrl & 0x80) {
+				pb &= 0x7f;
+				ds += ProcessByte8(rom[table + pb * 2 + 0], ds);
+				ds += ProcessByte8(rom[table + pb * 2 + 1], ds);
+			} else ds += ProcessByte8(pb, ds);
+			++s; ctrl <<= 1; i++;
+			if (ds - dst0 >= len) { done = 1; break; }
+		}
+		bvq.cSrc = s; bvq.cDst = ds; bvq.cBit = i; bvq.cCtrl = ctrl; bvq.cLastb = lastb; bvq.cLastb2 = lastb2;
+		lastb = k1; lastb2 = k2;
+	} else if (mode == 0) {
+		UINT32 j = len - bvq.cRem;
+		while (j < want && j < len) { CramStoreByte(dst0 + j, rom[(src0 + j) ^ 3], 3); j++; }
+		bvq.cRem = len - j;
+		done = j >= len;
+	} else done = 1;
+	if (done) bvq.cur = 0;
+	return done;
+}
+
+static void BvArtCheckEnd(UINT32 li)
+{
+	if (!bvChkFile || li != bvChkList) return;
+	const UINT32 ls = li % BVQ_L;
+	UINT32 bad = 0, bytes = 0;
+	for (UINT32 idx = bvq.l[ls].first; idx != bvq.l[ls].end; idx++) {
+		if (bvq.tail - idx > BVQ_N) continue;
+		const UINT32 slot = idx % BVQ_N, d = bvq.e[slot].dst & 0x7fffff, n = bvq.e[slot].len;
+		if (bvq.e[slot].mode != 0x00400000 && bvq.e[slot].mode != 0x00600000 && bvq.e[slot].mode != 0) continue;
+		for (UINT32 j = 0; j < n && d + j < 0x800000; j++) if (bvChk[d + j] != ((UINT8 *)RamCRam)[d + j]) bad++;
+		bytes += n;
+	}
+	bvChkLists++; bvChkBad += bad;
+	fprintf(bvChkFile, "list %u frame %u bytes %u entries %u mismatched %u\n", li, (UINT32)nCurrentFrame, bytes,
+	        bvq.l[ls].end - bvq.l[ls].first, bad);
+	bvChkList = 0xffffffffu;
+}
+
+static void BvArtLand(UINT32 now)
+{
+	while (bvq.head != bvq.tail) {
+		const UINT32 slot = bvq.head % BVQ_N, li = bvq.e[slot].list, ls = li % BVQ_L;
+		if (!bvq.l[ls].set || !BvReached(now, bvq.l[ls].start)) return;
+		const UINT32 k = BvArtBytesBy(now - bvq.l[ls].start, bvq.l[ls].total);
+		if (k <= bvq.e[slot].base) return;
+		UINT32 want = k - bvq.e[slot].base;
+		if (want > bvq.e[slot].len) want = bvq.e[slot].len;
+		if (!BvArtStep(bvq.head, want)) return;
+		bvq.head++;
+		if (bvq.head == bvq.l[ls].end) {
+			bvq.lhead = li + 1; BvArtCheckEnd(li);
+			if (bvTrN && BvTrOn()) BvTr("art list %u landed, %u bytes", li, bvq.l[ls].total);
+		}
+	}
+}
+
+static void BvArtForceHead()                  /* the queue is full: the oldest entry lands at once (diagnostic count) */
+{
+	const UINT32 slot = bvq.head % BVQ_N, li = bvq.e[slot].list, ls = li % BVQ_L;
+	BvArtStep(bvq.head, bvq.e[slot].len);
+	bvq.head++; bvq.forced++;
+	if (bvq.head == bvq.l[ls].end) { bvq.lhead = li + 1; BvArtCheckEnd(li); }
+}
+
+static void BvArtQueue(UINT32 mode, UINT32 src, UINT32 dst, UINT32 len)
+{
+	if (mode == 0x00800000) { chardma_table_address = src; return; }
+	if (!bvq.open) {
+		while (bvq.ltail - bvq.lhead >= BVQ_L - 1 && bvq.head != bvq.tail) BvArtForceHead();
+		const UINT32 ls = bvq.ltail % BVQ_L;
+		bvq.l[ls].start = 0; bvq.l[ls].total = 0; bvq.l[ls].first = bvq.tail; bvq.l[ls].end = bvq.tail; bvq.l[ls].set = 0;
+		bvq.ltail++; bvq.open = 1;
+	}
+	while (bvq.tail - bvq.head >= BVQ_N) BvArtForceHead();
+	const UINT32 li = bvq.ltail - 1, ls = li % BVQ_L, slot = bvq.tail % BVQ_N;
+	bvq.e[slot].src = src; bvq.e[slot].dst = dst; bvq.e[slot].len = len; bvq.e[slot].mode = mode;
+	bvq.e[slot].table = chardma_table_address; bvq.e[slot].base = bvq.l[ls].total; bvq.e[slot].list = li;
+	bvq.tail++;
+	bvq.l[ls].total += len; bvq.l[ls].end = bvq.tail;
+}
+
+static void BvArtListSet(UINT32 start)        /* the walk reached the list's end (BvArt): its start is known */
+{
+	if (!bvq.open) return;
+	const UINT32 li = bvq.ltail - 1, ls = li % BVQ_L;
+	bvq.l[ls].start = start; bvq.l[ls].set = 1; bvq.open = 0;
+	if (bvChkFile) {                          /* the check: this list at once into a copy, only when it is the only one waiting */
+		if (bvq.lhead != li || bvq.head != bvq.l[ls].first || bvq.cur || bvChkList != 0xffffffffu) { bvChkSkipped++; return; }
+		if (!bvChk) bvChk = (UINT8 *)malloc(0x800000);
+		if (!bvChk) return;
+		memcpy(bvChk, RamCRam, 0x800000);
+		UINT32 *keepRam = RamCRam; const bool keepTr = cramTrackingActive;
+		const UINT32 keepTable = chardma_table_address; const INT32 keepN = last_normal_byte; const UINT16 k1 = lastb, k2 = lastb2;
+		RamCRam = (UINT32 *)bvChk; cramTrackingActive = false;
+		for (UINT32 idx = bvq.l[ls].first; idx != bvq.l[ls].end; idx++) {
+			const UINT32 slot = idx % BVQ_N;
+			chardma_table_address = bvq.e[slot].table;
+			if (bvq.e[slot].mode == 0x00400000) cps3_do_char_dma(bvq.e[slot].src, bvq.e[slot].dst, bvq.e[slot].len);
+			else if (bvq.e[slot].mode == 0x00600000) cps3_do_alt_char_dma(bvq.e[slot].src, bvq.e[slot].dst, bvq.e[slot].len);
+			else if (bvq.e[slot].mode == 0)
+				for (UINT32 j = 0; j < bvq.e[slot].len; j++) bvChk[bvq.e[slot].dst + j] = RomUser[(bvq.e[slot].src + j) ^ 3];
+		}
+		RamCRam = keepRam; cramTrackingActive = keepTr;
+		chardma_table_address = keepTable; last_normal_byte = keepN; lastb = k1; lastb2 = k2;
+		bvChkList = li;
+	}
+}
+
 static void cps3_process_character_dma(UINT32 address)
 {
+	if (bvOn && bvArtProg) BvArtLand(BvNow());   // earlier lists' data up to now, before this list's
+	bvArtReqs = 0;                               // this list's own requests: BvArt asks for their number (T-1427)
 	for (INT32 i=0; i<0x1000; i+=3) {
 		UINT32 dat1 = RamCRam[i+0+(address)];
 		UINT32 dat2 = RamCRam[i+1+(address)];
@@ -473,23 +658,28 @@ static void cps3_process_character_dma(UINT32 address)
 		UINT32 real_destination =  dat2<<3;
 		UINT32 real_length      = (((dat1&0x001fffff)+1)<<3);
 		
-		if (dat1==0x01000000) break;	// end of list marker
+		if (dat1==0x01000000) { if (bvOn) BvArt(); break; }	// end of list marker
 		
+		if (bvOn && (dat1 & 0x00e00000) != 0x00800000) { bv.artBytes += real_length; bvArtReqs++; }
+		if (bvOn && bvArtProg) { BvArtQueue(dat1 & 0x00e00000, real_source, real_destination, real_length); continue; }
+		const UINT32 bvS0 = bvChSrc, bvE0 = bvChEsc;
 		switch ( dat1 & 0x00e00000 ) {
 		case 0x00800000:
 			chardma_table_address = real_source;
-			Sh2SetIRQLine(10, CPU_IRQSTATUS_ACK);
+			if (!bvOn) Sh2SetIRQLine(10, CPU_IRQSTATUS_ACK);
 			break;
 		case 0x00400000:
 			cps3_do_char_dma( real_source, real_destination, real_length );
-			Sh2SetIRQLine(10, CPU_IRQSTATUS_ACK);
+			bvArtSrc += bvChSrc - bvS0; bvArtEsc += bvChEsc - bvE0;
+			if (!bvOn) Sh2SetIRQLine(10, CPU_IRQSTATUS_ACK);
 			break;
 		case 0x00600000:
 			//bprintf(PRINT_NORMAL, _T("Character DMA (alt) start %08x to %08x with %d\n"), real_source, real_destination, real_length);
 			/* 8bpp DMA decompression
 			   - this is used on SFIII NG Sean's Stage ONLY */
 			cps3_do_alt_char_dma( real_source, real_destination, real_length );
-			Sh2SetIRQLine(10, CPU_IRQSTATUS_ACK);
+			bvArtAlt += real_length;
+			if (!bvOn) Sh2SetIRQLine(10, CPU_IRQSTATUS_ACK);
 			break;
 		case 0x00000000:
 			// Red Earth need this. 8192 byte trans to 0x00003000 (from 0x007ec000???)
@@ -499,7 +689,8 @@ static void cps3_process_character_dma(UINT32 address)
 			//memcpy( (UINT8 *)RamCRam + real_destination, RomUser + real_source, real_length );
 			for (INT32 j = 0; j < real_length; j++)
 				CramStoreByte(real_destination + j, RomUser[(real_source + j) ^ 3], 3);
-			Sh2SetIRQLine(10, CPU_IRQSTATUS_ACK);
+			bvArtRaw += real_length;
+			if (!bvOn) Sh2SetIRQLine(10, CPU_IRQSTATUS_ACK);
 			break;
 		default:
 			bprintf(PRINT_NORMAL, _T("Character DMA Unknown DMA List Command Type %08x\n"), dat1);
@@ -547,39 +738,41 @@ static INT32 MemIndex()
 
 UINT8 __fastcall cps3ReadByte(UINT32 addr)
 {
-	addr &= 0xc7ffffff;
-	
-//	switch (addr) {
-//
-//	default:
-//		bprintf(PRINT_NORMAL, _T("Attempt to read byte value of location %8x\n"), addr);
-//	}
+	const UINT32 raw = addr;
+	if (bvOn) BvUnmappedRead(raw, 8);
 	return 0;
 }
 
 UINT16 __fastcall cps3ReadWord(UINT32 addr)
 {
+	const UINT32 raw = addr;
+	if (bvOn && BvAddrIsHighUnmapped(raw)) { BvUnmappedRead(raw, 16); return 0; }
 	addr &= 0xc7ffffff;
+
+	// T-1455: Live M32' Rev01B PPU Registers (0x040C0000..00BF): live CRTC V-counter (+00), sync/blank pins (+0A),
+	// DMA status (+0C) mirrored x8 across 00..7F, and ASCII "M32' Rev01B   \r\n" mirrored x4 across 80..BF.
+	if (bvOn && addr >= 0x040c0000 && addr < 0x040c0100) {
+		if (addr >= 0x040c0080 && addr < 0x040c00c0) {
+			static const UINT16 kRev[8] = { 0x4D33, 0x3227, 0x2052, 0x6576, 0x3031, 0x4220, 0x2020, 0x0D0A };
+			return kRev[(addr & 0x0e) >> 1];
+		}
+		if (addr < 0x040c0080) {
+			switch (addr & 0x0e) {
+			case 0x00: return BvCrtcV();
+			case 0x0a: return BvCrtcPins();
+			case 0x0c: return BvStatus();
+			default:   return 0;
+			}
+		}
+		return 0;
+	}
 	
 	switch (addr) {
-	
-	// redearth will read this !!!
-#if 0
-	case 0x040c0000:
-		return RamVReg[0] >> 16;
-	case 0x040c0002:
-		return RamVReg[0] & 0xffff;
-	case 0x040c0004:
-		return RamVReg[1] >> 16;
-	case 0x040c0006:
-		return RamVReg[1] & 0xffff;
-#else
 	case 0x040c0000:
 	case 0x040c0002:
 	case 0x040c0004:
 	case 0x040c0006:
 		return 0;
-#endif
 
 	case 0x040c000c:
 		return dma_status;
@@ -587,20 +780,27 @@ UINT16 __fastcall cps3ReadWord(UINT32 addr)
 	case 0x040c000e: // ??
 		return 0;
 
-	case 0x05000000: return ~Cps3Input[1];
-	case 0x05000002: return ~Cps3Input[0];
+	// T-1427 PV H7: at idle three boards read FF37, FFFF, FFFF, 0000 and the same four words again from 05000008 on.
+	case 0x05000000: case 0x05000008: return ~Cps3Input[1] & 0xff37;
+	case 0x05000002: case 0x0500000a: return ~Cps3Input[0];
 	case 0x05000004: return ~Cps3Input[3];
-	case 0x05000006: return ~Cps3Input[2];
+	case 0x05000006: return 0;
 
 	case 0x05140000:
 	case 0x05140002:
 		// cd-rom read
-		
 		break;
 		
 	default:
+		if ((addr >= 0x05000000) && (addr < 0x05000800)) {
+			switch (addr & 6) {
+			case 0: return ~Cps3Input[1] & 0xff37;
+			case 2: return ~Cps3Input[0];
+			case 4: return ~Cps3Input[3];
+			default: return 0;
+			}
+		} else
 		if ((addr >= 0x05000a00) && (addr < 0x05000a20)) {
-			// cps3_unk_io_r
 			return 0xffff;
 		} else
 		if ((addr >= 0x05001000) && (addr < 0x05001204)) {
@@ -615,14 +815,18 @@ UINT16 __fastcall cps3ReadWord(UINT32 addr)
 			} else
 			if (addr == 0x202)
 				return cps3_current_eeprom_read;
-		} else
-		bprintf(PRINT_NORMAL, _T("Attempt to read word value of location %8x\n"), addr);
+		} else {
+			if (bvOn) BvUnmappedRead(raw, 16);
+			bprintf(PRINT_NORMAL, _T("Attempt to read word value of location %8x\n"), addr);
+		}
 	}
 	return 0;
 }
 
 UINT32 __fastcall cps3ReadLong(UINT32 addr)
 {
+	const UINT32 raw = addr;
+	if (bvOn && BvAddrIsHighUnmapped(raw)) { BvUnmappedRead(raw, 32); return 0; }
 	addr &= 0xc7ffffff;
 		
 	switch (addr) {
@@ -631,6 +835,7 @@ UINT32 __fastcall cps3ReadLong(UINT32 addr)
 		return 0x0404adad;
 
 	default:
+		if (bvOn) BvUnmappedRead(raw, 32);
 		bprintf(PRINT_NORMAL, _T("Attempt to read long value of location %8x\n"), addr);
 	}
 	return 0;
@@ -679,6 +884,10 @@ static void bankswitch_cram()
 	Sh2MapMemory(((UINT8 *)RamCRam) + (cram_bank << 20), 0x04100000, 0x041fffff, cramTrackingActive ? (MAP_READ | MAP_FETCH) : MAP_RAM);
     if(cramTrackingActive){Sh2MapHandler(5,0x04100000,0x041fffff,MAP_WRITE);
         Sh2SetWriteByteHandler(5,CramWriteByte);Sh2SetWriteWordHandler(5,CramWriteWord);Sh2SetWriteLongHandler(5,CramWriteLong);}
+	if (bvOn) {
+		static const UINT32 unm[6] = { 0x0c100000, 0x14100000, 0x1c100000, 0x2c100000, 0x34100000, 0x3c100000 };
+		for (INT32 i = 0; i < 6; i++) Sh2MapHandler(0, unm[i], unm[i] + 0x000fffff, MAP_READ);
+	}
 }
 
 void __fastcall cps3WriteWord(UINT32 addr, UINT16 data)
@@ -691,6 +900,7 @@ void __fastcall cps3WriteWord(UINT32 addr, UINT16 data)
 	case 0x040c0082:
 		spritelist_dma_prev = spritelist_dma;
 		spritelist_dma = data;
+		if (bvOn && bvTrN && BvTrOn()) BvTr("LIST %04X (latch %d)", data, ((data & 9) == 8 && (spritelist_dma_prev & 9) == 9));   // diagnostic
 		if ((spritelist_dma & 9) == 8 && (spritelist_dma_prev & 9) == 9) // 0->1
 		{
 			for (int i = 0; i < 0x2000/4; i += 4)
@@ -734,15 +944,17 @@ void __fastcall cps3WriteWord(UINT32 addr, UINT16 data)
 			cps3_process_character_dma( chardma_source | ((data & 0x003f) << 16) );
 		break;
 
-	// cps3_palettedma_w
-	case 0x040c00a0: paldma_source = (paldma_source & 0x0000ffff) | (data << 16); break;
-	case 0x040c00a2: paldma_source = (paldma_source & 0xffff0000) | (data <<  0); break;
-	case 0x040c00a4: paldma_dest = (paldma_dest & 0x0000ffff) | (data << 16); break;
-	case 0x040c00a6: paldma_dest = (paldma_dest & 0xffff0000) | (data <<  0); break;
-	case 0x040c00a8: paldma_fade = (paldma_fade & 0x0000ffff) | (data << 16); break;
-	case 0x040c00aa: paldma_fade = (paldma_fade & 0xffff0000) | (data <<  0); break;
-	case 0x040c00ac: paldma_length = data; break;
+	// cps3_palettedma_w (board mode: the transfer in flight is cps3_board.h's; a register written while one runs
+	// is stored, the running one keeps its own copy, a length written onto it moves its end)
+	case 0x040c00a0: if (bvOn) BvRegPre(); paldma_source = (paldma_source & 0x0000ffff) | (data << 16); if (bvOn) BvReg(addr); break;
+	case 0x040c00a2: if (bvOn) BvRegPre(); paldma_source = (paldma_source & 0xffff0000) | (data <<  0); if (bvOn) BvReg(addr); break;
+	case 0x040c00a4: if (bvOn) BvRegPre(); paldma_dest = (paldma_dest & 0x0000ffff) | (data << 16); if (bvOn) BvReg(addr); break;
+	case 0x040c00a6: if (bvOn) BvRegPre(); paldma_dest = (paldma_dest & 0xffff0000) | (data <<  0); if (bvOn) BvReg(addr); break;
+	case 0x040c00a8: if (bvOn) BvRegPre(); paldma_fade = (paldma_fade & 0x0000ffff) | (data << 16); if (bvOn) BvReg(addr); break;
+	case 0x040c00aa: if (bvOn) BvRegPre(); paldma_fade = (paldma_fade & 0xffff0000) | (data <<  0); if (bvOn) BvReg(addr); break;
+	case 0x040c00ac: if (bvOn) BvRegPre(); paldma_length = data; if (bvOn) { if (bvTrN && BvTrOn()) BvTr("AC %04X", data); BvReg(addr); } break;
 	case 0x040c00ae:
+		if (bvOn) { BvGo(data); break; }
 		//bprintf(PRINT_NORMAL, _T("palettedma [%04x]  from %08x to %08x fade %08x size %d\n"), data, (paldma_source << 1), paldma_dest, paldma_fade, paldma_length);
 		if (data & 0x0002) {
 			for (UINT32 i=0; i<paldma_length; i++) {
@@ -798,9 +1010,11 @@ void __fastcall cps3WriteWord(UINT32 addr, UINT16 data)
 	case 0x05050026: break;
 			
 	case 0x05100000:
+		if (bvOn && bvTrN && BvTrOn()) BvTr("irq 12 acknowledged");
 		Sh2SetIRQLine(12, CPU_IRQSTATUS_NONE);
 		break;
 	case 0x05110000:
+		if (bvOn && bvTrN && BvTrOn()) BvTr("irq 10 acknowledged");
 		Sh2SetIRQLine(10, CPU_IRQSTATUS_NONE);
 		break;
 
@@ -820,6 +1034,7 @@ void __fastcall cps3WriteWord(UINT32 addr, UINT16 data)
 			// 0x040C0060 ~ 0x040C007f : cps3_fullscreenzoom
 
 			addr &= 0xff;
+			if (bvOn && bvTrN && BvTrOn()) BvTr("VREG %02X %04X", addr, data);   // diagnostic (lane E, F16)
 #ifdef LSB_FIRST
 			((UINT16 *)RamVReg)[ (addr >> 1) ^ 1 ] = data;
 #else
@@ -984,6 +1199,12 @@ UINT32 __fastcall cps3RomReadLongSpe(UINT32 addr)
 
 UINT8 __fastcall cps3VidReadByte(UINT32 addr)
 {
+	if (bvOn) {        // board: the transfer settled to now; 15 bits
+		addr &= 0xc7ffffff;
+		BvAdvance(BvNow());
+		UINT16 w = BvPalWord((addr - 0x04080000) & ~1);
+		return (addr & 1) ? (UINT8)w : (UINT8)(w >> 8);
+	}
 	bprintf(PRINT_NORMAL, _T("Video Attempt to read byte value of location %8x\n"), addr);
 //	addr &= 0xc7ffffff;
 	return 0;
@@ -991,6 +1212,12 @@ UINT8 __fastcall cps3VidReadByte(UINT32 addr)
 
 UINT16 __fastcall cps3VidReadWord(UINT32 addr)
 {
+	if (bvOn) {
+		addr &= 0xc7ffffff;
+		BvAdvance(BvNow());
+		if (bvTrN && BvFacePen(((addr - 0x04080000) & 0x3ffff) >> 1) && BvTrOn()) BvTr("PALR %05X %04X", ((addr - 0x04080000) & 0x3ffff) >> 1, BvPalWord((addr - 0x04080000) & ~1));
+		return BvPalWord((addr - 0x04080000) & ~1);
+	}
 	bprintf(PRINT_NORMAL, _T("Video Attempt to read word value of location %8x\n"), addr);
 //	addr &= 0xc7ffffff;
 	return 0;
@@ -998,13 +1225,37 @@ UINT16 __fastcall cps3VidReadWord(UINT32 addr)
 
 UINT32 __fastcall cps3VidReadLong(UINT32 addr)
 {
+	if (bvOn) {
+		addr &= 0xc7ffffff;
+		BvAdvance(BvNow());
+		UINT32 o = (addr - 0x04080000) & ~3;
+		if (bvTrN && (BvFacePen((o & 0x3ffff) >> 1) || BvFacePen(((o & 0x3ffff) >> 1) + 1)) && BvTrOn()) BvTr("PALR %05X %04X %04X (long)", (o & 0x3ffff) >> 1, BvPalWord(o), BvPalWord(o + 2));
+		return ((UINT32)BvPalWord(o) << 16) | BvPalWord(o + 2);
+	}
 	bprintf(PRINT_NORMAL, _T("Video Attempt to read long value of location %8x\n"), addr);
 //	addr &= 0xc7ffffff;
 	return 0;
 }
 
+void __fastcall cps3VidWriteWord(UINT32 addr, UINT16 data);
 void __fastcall cps3VidWriteByte(UINT32 addr, UINT8 data)
 {
+	if (bvOn) {        // board: lands in its lane with the byte's bit 7 clear (m_v)
+		UINT32 a = addr & 0xc7ffffff;
+		if ((a >= 0x04080000) && (a < 0x040c0000)) {
+			BvAdvance(BvNow());
+			UINT32 o = a - 0x04080000;
+#ifdef LSB_FIRST
+			UINT16 w = RamPal[(o >> 1) ^ 1];
+#else
+			UINT16 w = RamPal[o >> 1];
+#endif
+			w = (o & 1) ? (UINT16)((w & 0xff00) | (data & 0x7f)) : (UINT16)((w & 0x00ff) | ((data & 0x7f) << 8));
+			BvLogLine(BVK_PAL_BYTE, "colour %05X byte %u = %02X", o >> 1, o & 1, data);
+			cps3VidWriteWord(a & ~1, w);
+			return;
+		}
+	}
 	bprintf(PRINT_NORMAL, _T("Video Attempt to write byte value %2x to location %8x\n"), data, addr);
 }
 
@@ -1013,7 +1264,9 @@ void __fastcall cps3VidWriteWord(UINT32 addr, UINT16 data)
 	addr &= 0xc7ffffff;
 	if ((addr >= 0x04080000) && (addr < 0x040c0000)) {
 		// Palette
+		if (bvOn) BvAdvance(BvNow());      // board: the transfer's colours before this store land first
 		UINT32 palindex = (addr - 0x04080000) >> 1;
+		if (bvOn && bvTrN && BvFacePen(palindex) && BvTrOn()) BvTr("PALW %05X %04X (transfer on %d, %u of %u landed)", palindex, data, bv.on, bv.done, bv.stop);
 #ifdef LSB_FIRST
 		RamPal[palindex ^ 1] = data;
 #else
@@ -1037,6 +1290,11 @@ void __fastcall cps3VidWriteWord(UINT32 addr, UINT16 data)
 void __fastcall cps3VidWriteLong(UINT32 addr, UINT32 data)
 {
 	addr &= 0xc7ffffff;
+	if (bvOn && (addr >= 0x04080000) && (addr < 0x040c0000)) {   // board: lands as two words (m_v, p_store)
+		cps3VidWriteWord(addr & ~3, (UINT16)(data >> 16));
+		cps3VidWriteWord((addr & ~3) + 2, (UINT16)data);
+		return;
+	}
 	if ((addr >= 0x04080000) && (addr < 0x040c0000)) {
 
 		if ( data != 0 )
@@ -1179,11 +1437,16 @@ static INT32 Cps3Reset()
 {
 	// Bound the new model to the measured game/board family. Other SH-2 games
 	// retain the existing core timing and state layout.
-	Sh2SetCps3Timing(nInfiniteCps3Timing == 1 && !strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1"));
+	Sh2SetCps3Timing((nInfiniteCps3Timing == 1 && !strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1")) ? (bvClock24 ? 2 : 1) : 0);
+	bvBusHung = 0;
 	InfiniteCps3IdleReset(&infiniteIdle);
 	CramCheck();
 	memset(RamStart, 0, RamEnd - RamStart);
 	CramImported();
+	// (12-23, T-1146) the colour memory is inside that range, its host colours (Cps3CurPal) are not: rebuild them from it
+	// before the next picture, as after a loaded state. Without this every entry kept its colour from before the Reset
+	// until the game wrote it again.
+	cps3_palette_change = 1;
 
 	// re-map cram_bank
 	cram_bank = 0;
@@ -1232,6 +1495,8 @@ static INT32 Cps3Reset()
 
 	dma_timer = -1;
 	dma_status = 0;
+	BvReset();
+	bvChkList = 0xffffffffu;		// diagnostic: the art check's pending list went with the queue
 
 	spritelist_dma = 0;
 	spritelist_dma_prev = 0;
@@ -1258,6 +1523,23 @@ static void be_to_le(UINT8 * p, INT32 size)
 		c = *(p+0);	*(p+0) = *(p+3);	*(p+3) = c;
 		c = *(p+1);	*(p+1) = *(p+2);	*(p+2) = c;
 	}
+}
+
+// board mode: text RAM's even bytes are not the CPU's (T1, T2; the film's m_v: they read FF)
+static UINT8 __fastcall cps3SSReadByte(UINT32 addr)
+{
+	UINT32 o = (addr & 0xc7ffffff) - 0x05040000;
+	return (o & 1) ? ((UINT8 *)RamSS)[(o & 0xffff) ^ 3] : 0xff;
+}
+static UINT16 __fastcall cps3SSReadWord(UINT32 addr)
+{
+	UINT32 o = ((addr & 0xc7ffffff) - 0x05040000) & 0xfffe;
+	return (UINT16)(0xff00 | (((UINT16 *)RamSS)[(o >> 1) ^ 1] & 0x00ff));
+}
+static UINT32 __fastcall cps3SSReadLong(UINT32 addr)
+{
+	UINT32 o = ((addr & 0xc7ffffff) - 0x05040000) & 0xfffc;
+	return 0xff00ff00 | (RamSS[o >> 2] & 0x00ff00ff);
 }
 
 INT32 cps3Init()
@@ -1372,6 +1654,29 @@ INT32 cps3Init()
 //		Sh2MapMemory(RamCRam,		0x04100000, 0x041fffff, MAP_RAM);	// map this while reset
 //		Sh2MapMemory(RamGfx,		0x04200000, 0x043fffff, MAP_WRITE);
 		Sh2MapMemory((UINT8 *) RamSS,	0x05040000, 0x0504ffff, MAP_RAM);	// 'SS' RAM (Score Screen) (text tilemap + toles)
+		bvOn = BvWanted();
+		{ const char *e = getenv("INFINITE_CPS3_CLOCK"); bvClock24 = (e && (atoi(e) == 24 || atoi(e) == 24576)) ? 1 : 0;
+		  bvFrameCycles = bvClock24 ? BV_FRAME_CYCLES_24 : BV_FRAME_CYCLES_25; }
+		cps3SndBoard(bvOn);
+		{ const char *e = getenv("INFINITE_CPS3_BOARD_LOG"); bvErWant = bvOn && e && *e; }
+		{ const char *e = getenv("INFINITE_CPS3_BUSY_RISE"); bvRiseFix = (e && *e) ? (INT32)strtoul(e, NULL, 10) : -1; }   // a proof's switch
+		{ const char *e = getenv("INFINITE_CPS3_BUSY_PHASE"); bvPhase = (e && *e) ? (UINT32)strtoul(e, NULL, 10) : 0; }   // a proof's switch
+		{ const char *e = getenv("INFINITE_CPS3_ART_AT_ONCE"); bvArtProg = !(e && e[0] == '1' && !e[1]); }
+		{ const char *e = getenv("INFINITE_CPS3_ARTCHECK"); if (bvOn && bvArtProg && e && e[0] && !bvChkFile) bvChkFile = fopen(e, "w"); }
+		if (nInfiniteCps3Timing == 1 && !strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1")) BvProfInit();   // diagnostic only
+		if (bvOn) PkInit();   // diagnostic only
+		{ const char *e = getenv("INFINITE_CPS3_LINE_LIMIT");
+		  if (!bvOn) { lnLimit = 0; lnLayCost = 0; }
+		  else if (e && *e) { lnLimit = atoi(e); lnLayCost = (lnLimit == LN_BOARD) ? 1 : 0; }
+		  else { lnLimit = LN_BOARD; lnLayCost = 1; }
+		  static INT32 said = 0; if (pkFile && !said) { said = 1; fprintf(pkFile, "# TILES: T frame tiles@picture line/layers band (lines of 152-160) cut (161 or more) gone (dots at 151, at 159-nlay) | lines=tiles/layers\n"); } }
+		if (bvOn) {
+			Sh2MapMemory((UINT8 *) RamSS, 0x05040000, 0x0504ffff, MAP_WRITE | MAP_FETCH);
+			Sh2MapHandler(6, 0x05040000, 0x0504ffff, MAP_READ);
+			Sh2SetReadByteHandler(6, cps3SSReadByte);
+			Sh2SetReadWordHandler(6, cps3SSReadWord);
+			Sh2SetReadLongHandler(6, cps3SSReadLong);
+		}
 		
 		Sh2SetReadByteHandler (0, cps3ReadByte);
 		Sh2SetReadWordHandler (0, cps3ReadWord);
@@ -1426,7 +1731,7 @@ INT32 cps3Init()
 		Sh2SetWriteLongHandler(3, cps3SndWriteLong);
 		
 		Sh2MapMemory((UINT8 *)RamPal,		0x04080000, 0x040bffff, MAP_READ);	// 16bit BE Colors
-		Sh2MapHandler(4,			0x04080000, 0x040bffff, MAP_WRITE);
+		Sh2MapHandler(4,			0x04080000, 0x040bffff, bvOn ? (MAP_READ | MAP_WRITE) : MAP_WRITE);
 
 		Sh2SetReadByteHandler (4, cps3VidReadByte);
 		Sh2SetReadWordHandler (4, cps3VidReadWord);
@@ -1434,6 +1739,11 @@ INT32 cps3Init()
 		Sh2SetWriteByteHandler(4, cps3VidWriteByte);
 		Sh2SetWriteWordHandler(4, cps3VidWriteWord);
 		Sh2SetWriteLongHandler(4, cps3VidWriteLong);
+		if (bvOn) {
+			// I3: unmapped A[28:27] != 0 external bus aliases go to Handler 0 instead of mirroring valid CS0..CS3.
+			Sh2MapHandler(0, 0x08000000, 0x1fffffff, MAP_READ);
+			Sh2MapHandler(0, 0x28000000, 0x3fffffff, MAP_READ);
+		}
 
 #ifdef SPEED_HACK
 		// install speedup read handler
@@ -1460,6 +1770,8 @@ INT32 cps3Init()
 
 INT32 cps3Exit()
 {
+	PkExit();
+	if (bvLog && bvErUnused) { fprintf(bvLog, "early status reads thrown away unused: %u\n", bvErUnused); fflush(bvLog); }
 	CramTrackingExit();
 	bprintf(0, _T("CPS-3 Driver exit....\n"));
 	Sh2Exit();
@@ -1467,7 +1779,10 @@ INT32 cps3Exit()
 	BurnFree(Mem);
 	BurnFree(Cps3PresentUndo);
 
-	cps3SndExit();	
+	cps3SndExit();
+	if (bppFile) { BvProfFlush(0); BvProfDump(); fclose(bppFile); bppFile = NULL; }
+	if (bvChkFile) { fprintf(bvChkFile, "lists %u skipped %u mismatched %u forced %u\n", bvChkLists, bvChkSkipped, bvChkBad, bvq.forced); fclose(bvChkFile); bvChkFile = NULL; }
+	if (bvChk) { free(bvChk); bvChk = NULL; }   // the profiler's last scene sums (diagnostic)	
 	
 	return 0;
 }
@@ -1756,6 +2071,28 @@ enum
 	CPS3_TRANSPARENCY_PEN_INDEX_BLEND
 };
 
+// the record drawn last is charged to its lines when the next one comes (the tiles inside it are counted by column)
+static void LnFlush()
+{
+	if (!lnN) return;
+	if (bvZoomed) { for (INT32 p = 0; p < 224; p++) if (bvRowS[p] >= lnY && bvRowS[p] < lnY + lnH) lnTile[p] += lnN; }
+	else for (INT32 p = lnY < 0 ? 0 : lnY; p < lnY + lnH && p < 224; p++) lnTile[p] += lnN;
+	lnN = 0;
+}
+
+static void LnRecord(const UINT32 *list, const UINT32 *rec, INT32 gscrolly)
+{
+	static const INT32 tiles[4] = { 8, 1, 2, 4 };
+	const UINT32 v3 = rec[2];
+	lnH = ((v3 >> 24) & 127) + 1;
+	lnY = (0x3ff - ((list[1] & 0x3ff) + (rec[1] & 0x3ff) + gscrolly) - ((v3 & 0x0300) == 0x0300 ? (lnH + 1) / 2 + 17 : 18)) & 0x3ff;
+	if (lnY & 0x200) lnY -= 0x400;
+	if (tiles[(v3 >> 2) & 3] == 1 && (tiles[v3 & 3] == 1 || (v3 & 0x0300) != 0x0300)) lnH = ((lnH - 1) & 31) + 1;   // as the record is drawn
+	lnN = tiles[v3 & 3];
+}
+
+static void LnMap(INT32 p, const UINT32 *regs) { if ((UINT32)p < 224 && (regs[1] & 0x8000)) { lnTile[p] += ((regs[1] >> 16) & 0x3ff) + 1; lnLays[p]++; } }
+
 static void cps3_drawgfxzoom_2(UINT32 code, UINT32 pal, INT32 flipx, INT32 flipy, INT32 sx, INT32 sy, INT32 scalex, INT32 scaley, INT32 alpha, INT32 transparency)
 {
 	if (!scalex || !scaley) return;
@@ -1816,6 +2153,7 @@ static void cps3_drawgfxzoom_2(UINT32 code, UINT32 pal, INT32 flipx, INT32 flipy
 			switch( transparency ) {
 			case CPS3_TRANSPARENCY_PEN_INDEX:
 				for( INT32 y=sy; y<ey; y++ ) {
+					if (LnFull(y, lnCol)) { y_index += dy; continue; }
 					UINT8 * source = source_base + (y_index>>16) * 16;
 					UINT32 * dest = RamScreen + y * 512 * 2;
 					INT32 x_index = x_index_base;
@@ -1833,6 +2171,7 @@ static void cps3_drawgfxzoom_2(UINT32 code, UINT32 pal, INT32 flipx, INT32 flipy
 				break;
 			case CPS3_TRANSPARENCY_PEN_INDEX_BLEND:
 				for( INT32 y=sy; y<ey; y++ ) {
+					if (LnFull(y, lnCol)) { y_index += dy; continue; }
 					UINT8 * source = source_base + (y_index>>16) * 16;
 					UINT32 * dest = RamScreen + y * 512 * 2;
 					INT32 x_index = x_index_base;
@@ -1843,8 +2182,15 @@ static void cps3_drawgfxzoom_2(UINT32 code, UINT32 pal, INT32 flipx, INT32 flipy
 						UINT8 c = source[ (x_index>>16) ^ 3 ];
 #endif
 						if (c) {
-							if (alpha == 6)
-								dest[x] |= (c & 0xf) << 13;
+							if (alpha == 6) {
+								// board (T-1212, both films of 12-24, all four bits): the pen REPLACES bits 13-16 of the colour
+								// index underneath, colour = RAM[(pen << 13) + (i & 0x1fff)]; nothing of them is kept. A pen whose
+								// low four bits are 0 (16, 32 ..) leaves the pixel as it is, as before: not measured.
+								if (bvOn) { if (c & 0xf) { pkBl[(dest[x] >> 13) & 15][c & 15]++; dest[x] = (dest[x] & 0x1fff) | ((c & 0xf) << 13); } }
+								else dest[x] |= (c & 0xf) << 13;
+							} else if (bvOn)
+								// Panel 3 H7 (B1, proven 4/4 on 2 boards): MAME SSV replace clears bit 16 when 8-bit shadow overwrites 6-bit blend.
+								dest[x] = (dest[x] & 0x07fff) | ((c & 1) << 15) | ((pal & 0x1) << 16);
 							else
 								dest[x] |= ((c & 1) << 15) | ((pal & 0x1) << 16);
 						}
@@ -1858,55 +2204,165 @@ static void cps3_drawgfxzoom_2(UINT32 code, UINT32 pal, INT32 flipx, INT32 flipy
 	}
 }
 
-static void cps3_draw_tilemapsprite_line(INT32 drawline, UINT32 * regs )
+// Board (T-1203; panel 6 of probe 2b and the game's FIGHT!, both films of 12-24): a record of cols x rows tiles drawn at
+// w x h pixels takes the source pixel under the MIDDLE of each drawn pixel. Down the picture the record is one piece: drawn
+// line y shows art line floor(16 rows (2 y + 1) / (2 h)). Across, every tile stands for itself: tile k starts at
+// floor(k w / cols), ends where the next one starts, and its own width t samples it: floor((16 x + 8) / t). The two agree
+// wherever w is a multiple of cols (all of panel 6); the messages at 110, 98 and 86 over four tiles tell them apart (18
+// records in 3 film frames, each fits this law best of 100 tried; at the middle +- 1/16 pixel the vertical one fits worse).
+// A flipped record: the source pixel's number is mirrored (a flipped one with w no multiple of cols: not measured).
+// A column's width counts modulo 32 like a single tile's, 0 as 32, and the next column stands right behind it: four tiles asked
+// at 1 pixel in all draw 32 + 32 + 32 + 1 (panel 2's G7, both films). No record of the game's asks for less than a pixel a column.
+// tile0: the record's first tile (already a multiple of its tile count), the tiles run down each column, then across.
+static void cps3_drawrecord_board(UINT32 tile0, INT32 cols, INT32 rows, UINT32 pal, INT32 flipx, INT32 flipy, INT32 sx, INT32 sy, INT32 w, INT32 h, INT32 gran, INT32 transparency)
 {
-	INT32 scrolly =  ((regs[0]&0x0000ffff)>>0)+4;
-	INT32 line = drawline + scrolly;
-	line &= 0x3ff;
-
-	if (!(regs[1]&0x00008000)) return;
-
-	{
-		UINT32 mapbase =  (regs[2]&0x007f0000)>>16;
-		UINT32 linebase=  (regs[2]&0x7f000000)>>24;
-		INT32 linescroll_enable = (regs[1]&0x00004000);
-
-		INT32 scrollx;
-		INT32 tileline = (line/16)+1;
-		INT32 tilesubline = line % 16;
-
-		mapbase = mapbase << 10;
-		linebase = linebase << 10;
-
-		if (!linescroll_enable)	{
-			scrollx =  (regs[0]&0xffff0000)>>16;
-		} else {
-			scrollx =  (regs[0]&0xffff0000)>>16;
-			scrollx+= (RamSpr[linebase+((line+16)&0x3ff)]>>16)&0x3ff; // test case: sfiii Ryu's stage 2nd round floor
+	INT16 srcx[128];
+	INT32 x0 = sx < 0 ? -sx : 0, x1 = 0;
+	for (INT32 k = 0; k < cols; k++) {
+		// T-1427 PV N2: a column asked for at 64 pixels or more is drawn as one of 32 whose last pixel is missing: 31 wide (64 on both films of
+		// probe 2b, 79 and 128 on probe 1's: rows C7, N2). Under 64 the width counts modulo 32, 0 as 32 (15 .. 32, 48).
+		const INT32 ask = ((k + 1) * w) / cols - (k * w) / cols, t = ((ask - 1) & 31) + 1;
+		const INT32 full = ask >= 64 ? 32 : t, wide = ask >= 64 ? 31 : t;
+		for (INT32 x = 0; x < wide; x++) {
+			const INT32 s = 16 * k + (16 * x + 8) / full;
+			srcx[x1 + x] = (INT16)(flipx ? 16 * cols - 1 - s : s);
 		}
-
-		if (drawline>cps3_gfx_max_y+4) return;
-
-		for (INT32 x=0;x<(cps3_gfx_max_x/16)+2;x++) {
-
-			UINT32 dat;
-			INT32 tileno;
-			INT32 colour;
-			INT32 bpp;
-			INT32 xflip,yflip;
-
-			dat = RamSpr[mapbase+((tileline&63)*64)+((x+scrollx/16)&63)];
-			tileno = (dat & 0xfffe0000)>>17;
-			colour = (dat & 0x000001ff)>>0;
-			bpp =    (dat & 0x00000200)>>9;
-			yflip  = (dat & 0x00000800)>>11;
-			xflip  = (dat & 0x00001000)>>12;
-
-			if (!bpp) colour <<= 8;
-			else colour <<= 6;
-
-			cps3_drawgfxzoom_1(tileno,colour,xflip,yflip,(x*16)-scrollx%16,drawline-tilesubline, drawline);
+		x1 += wide;
+	}
+	if (sx + x1 > cps3_gfx_max_x + 1) x1 = cps3_gfx_max_x + 1 - sx;
+	for (INT32 row = (bvZoomed || sy < 0) ? 0 : sy; row <= cps3_gfx_max_y; row++) {
+		const INT32 y = (bvZoomed ? bvRowS[row] : row) - sy;
+		if (y < 0) continue;
+		if (y >= h) break;
+		if (LnFull(row, 0)) continue;
+		INT32 v = (8 * rows * (2 * y + 1)) / h;
+		if (flipy) v = 16 * rows - 1 - v;
+		UINT32 *dest = RamScreen + row * 512 * 2 + sx;
+		for (INT32 x = x0; x < x1; x++) {
+			const INT32 u = srcx[x];
+			if (LnFull(row, flipx ? cols - 1 - (u >> 4) : u >> 4)) continue;
+			const UINT8 *source = (UINT8 *)RamCRam + ((tile0 + (u >> 4) * rows + (v >> 4)) & 0x7fff) * 256 + (v & 15) * 16;
+#if BE_GFX_CRAM
+			const UINT8 c = source[u & 15];
+#else
+			const UINT8 c = source[(u & 15) ^ 3];
+#endif
+			if (!c) continue;
+			if (transparency == CPS3_TRANSPARENCY_PEN_INDEX) dest[x] = pal << gran | c;
+			else if (gran == 6) { if (c & 0xf) { pkBl[(dest[x] >> 13) & 15][c & 15]++; dest[x] = (dest[x] & 0x1fff) | ((c & 0xf) << 13); } }   // as in cps3_drawgfxzoom_2
+			else dest[x] = (dest[x] & 0x07fff) | ((c & 1) << 15) | ((pal & 0x1) << 16);   // Panel 3 H7 (B1): MAME SSV replace
 		}
+	}
+}
+
+// Board (T-1203, films of 12-24, chapters 0D and 15): a six-bit map cell (0x200) draws pen AND 63, pens 64, 128 and 192 nothing.
+static void cps3_drawmapline6_board(UINT32 code, UINT32 pal, INT32 flipx, INT32 x, INT32 subline, INT32 row)
+{
+	UINT32 *dst = RamScreen + row * 1024 + x;
+	const UINT8 *src = (UINT8 *)RamCRam + code * 256 + 16 * subline;
+	UINT32 over = 0;	// pens over 63, for the picture check
+	for (INT32 i = 0; i < 16; i++) {
+#if BE_GFX_CRAM
+		const UINT8 c = src[flipx ? 15 - i : i];
+#else
+		const UINT8 c = src[(flipx ? 15 - i : i) ^ 3];
+#endif
+		over += c >> 6 ? 1 : 0;
+		if (c & 63) dst[i] = (c & 63) | pal;
+	}
+	PkMapPens(code, pal, over);
+}
+
+// drawline: the scene line, row: where it stands in RamScreen (the same unless a board's picture is zoomed)
+static void cps3_draw_tilemapsprite_line(INT32 drawline, INT32 row, UINT32 * regs )
+{
+	INT32 scrolly = ((regs[0] & 0x0000ffff) >> 0) + 4;
+	INT32 line = (drawline + scrolly) & 0x3ff;
+
+	if (!(regs[1] & 0x00008000)) return;
+	if (bvOn && (regs[1] & 0x4000) && (regs[1] & 0x3fff)) BvTmapLowBits(regs);
+
+	const UINT32 mapbase  = ((regs[2] & 0x007f0000) >> 16) << 10;
+	const UINT32 linebase = ((regs[2] & 0x7f000000) >> 24) << 10;
+	const UINT32 ctrl     = regs[1] & 0x0000ffff;
+	const INT32  lscr_en  = (ctrl & 0x4000) != 0;
+	const INT32  lzoom_en = bvOn && ((ctrl & 0x2000) != 0);
+
+	const INT32 tileline    = (line / 16) + 1;
+	const INT32 tilesubline = line & 15;
+
+	// C9 low bits (0x03FF, scrn_line_prm): line-table index offset (0/457,984 color errors across all 11 Panel 4 phases).
+	const UINT32 line_idx = (UINT32)(line + 16 + (bvOn && lscr_en ? (INT32)(ctrl & 0x03ff) : 0)) & 0x3ff;
+	const UINT32 line_ent = (lscr_en || lzoom_en) ? RamSpr[linebase + line_idx] : 0;
+
+	INT32 scrollx = (regs[0] & 0xffff0000) >> 16;
+	if (lscr_en) {
+		scrollx += (line_ent >> 16) & 0x3ff;
+	}
+
+	if (row < 0 || row > cps3_gfx_max_y + 4) return;
+
+	if (lzoom_en) {
+		// C9 bit 0x2000 (per-line horizontal zoom): unified 5-bit per-tile DDA scaler (ask>=64 -> 31 px, post-scale fine scroll).
+		const INT32 cols = ((regs[1] >> 16) & 0x03ff) + 1;
+		const INT32 W    = (INT32)(line_ent & 0xffff) + 1;
+		const INT32 base_tile = (scrollx >> 4) & 63;
+		INT32 pos = -(scrollx & 15);
+		UINT32 *dst = RamScreen + row * 1024;
+
+		for (INT32 k = 0; k < cols; k++) {
+			if (LnFull(row, k)) break;
+			if (pos > cps3_gfx_max_x) break;
+
+			const INT32 ask  = ((k + 1) * W) / cols - (k * W) / cols;
+			const INT32 t    = ((ask - 1) & 31) + 1;
+			const INT32 full = (ask >= 64) ? 32 : t;
+			const INT32 wide = (ask >= 64) ? 31 : t;
+
+			const UINT32 dat    = RamSpr[mapbase + ((tileline & 63) * 64) + ((base_tile + k) & 63)];
+			const UINT32 tileno = (dat & 0xfffe0000) >> 17;
+			const INT32  bpp    = (dat & 0x00000200) >> 9;
+			const UINT32 pal    = (dat & 0x000001ff) << (bpp ? 6 : 8);
+			const INT32  yflip  = (dat & 0x00000800) >> 11;
+			const INT32  xflip  = (dat & 0x00001000) >> 12;
+			const INT32  sy     = yflip ? (15 - tilesubline) : tilesubline;
+			const UINT8 *src    = (UINT8 *)RamCRam + (tileno & 0x7fff) * 256 + sy * 16;
+
+			for (INT32 x = 0; x < wide; x++) {
+				const INT32 sx = pos + x;
+				if (sx < 0) continue;
+				if (sx > cps3_gfx_max_x) break;
+				INT32 u = (16 * x + 8) / full;
+				if (u > 15) u = 15;
+				if (xflip) u = 15 - u;
+#if BE_GFX_CRAM
+				UINT8 c = src[u];
+#else
+				UINT8 c = src[u ^ 3];
+#endif
+				if (bpp) c &= 63;
+				if (c) dst[sx] = pal | c;
+			}
+			pos += wide;
+		}
+		return;
+	}
+
+	for (INT32 x=0;x<(cps3_gfx_max_x/16)+2;x++) {
+		if (LnFull(row, x)) break;
+
+		const UINT32 dat    = RamSpr[mapbase+((tileline&63)*64)+((x+scrollx/16)&63)];
+		const INT32  tileno = (dat & 0xfffe0000)>>17;
+		INT32        colour = (dat & 0x000001ff)>>0;
+		const INT32  bpp    = (dat & 0x00000200)>>9;
+		const INT32  yflip  = (dat & 0x00000800)>>11;
+		const INT32  xflip  = (dat & 0x00001000)>>12;
+
+		if (!bpp) colour <<= 8;
+		else colour <<= 6;
+
+		if (bvOn && bpp) cps3_drawmapline6_board(tileno, colour, xflip, (x*16)-scrollx%16, yflip ? 15 - tilesubline : tilesubline, row);
+		else cps3_drawgfxzoom_1(tileno,colour,xflip,yflip,(x*16)-scrollx%16,row-tilesubline, row);
 	}
 }
 
@@ -1914,7 +2370,7 @@ static void cps3_draw_tilemapsprite_line(INT32 drawline, UINT32 * regs )
 // RAM sources before it triggers the sprite-list DMA. 0612E610 also writes the four tilemap scroll pairs;
 // they must use that same latch or scrolling separates their pixel sampling from the live clipping windows
 // (T-0227, Ryu's sky). Other register fields retain their current values. Global-pair validation:
-// run/input_latency_sweep; tilemap-pair evidence: work_20261018/codex-blackline/prediction-check.json.
+// our notes; tilemap-pair evidence: our notes.
 static UINT32 Cps3NextLatchRegs[0x40];
 
 static inline UINT16 Cps3MainWord(UINT32 addr)
@@ -1935,6 +2391,47 @@ static UINT32 *Cps3PredictNextLatchRegs()
 		INT32 yoffset = RamMain[5 ^ 3] ? 4 : Cps3MainWord(0x0200DCE0) - 260;
 		UINT16 y = (-Cps3MainWord(0x0206A110 + i * 16) + Cps3MainWord(0x0200DCD4) + yoffset) & 1023;
 		Cps3NextLatchRegs[8 + i * 4] = ((UINT32)x << 16) | y;
+	}
+	if (bvOn) {
+		// board (lane E 12-17, the film's F16): the VBlank handler's tilemap pass (0612E610, after the sprite-list latch,
+		// before the scan-out) writes each tilemap's words 1 and 2 too, and the board shows them with that latched list:
+		// at every 2I super start the handler turns tilemaps 0 and 1 off one frame before the list holds the super's
+		// screen, and the board shows that frame's background black. Predicted from the RAM the pass reads: its enable
+		// pass 0612E14C when byte 0206A1E0 is set (masks 06605548 / bits 0660554A, from word 0206A1DE), the shadows
+		// 0206A154 + 10k, the line words 0206A1BE / 0206A1CE + 4k and the map / line bases 0206A184 / 0206A188 + 16k.
+		UINT16 sh6[4];
+		for (INT32 k = 0; k < 4; k++) sh6[k] = Cps3MainWord(0x0206A15A + k * 10);
+		if (RamMain[(0x0206A1E0 - 0x02000000) ^ 3]) {
+			const UINT8 *rom = cps3_isSpecial ? RomGame : RomGame_D;
+			UINT16 v = Cps3MainWord(0x0206A1DE);
+			for (INT32 j = 0; j < 3; j++) {
+				UINT16 mask = *(UINT16 *)(rom + ((0x00605548 + j * 4) ^ 2));
+				UINT16 bits = *(UINT16 *)(rom + ((0x0060554A + j * 4) ^ 2));
+				for (INT32 k = 0; k < 4; k++, mask <<= 1) {
+					if ((v & mask) == mask) sh6[k] |= bits; else sh6[k] &= ~bits;
+				}
+			}
+		}
+		for (INT32 k = 0; k < 4; k++) {
+			UINT16 w4 = Cps3MainWord(0x0206A158 + k * 10);
+			UINT16 w6 = (sh6[k] & 0xF000) | (Cps3MainWord(0x0206A1BE + k * 4) & 1023) | (Cps3MainWord(0x0206A1CE + k * 4) & 0x0C00);
+			UINT16 w8 = Cps3MainWord(0x0206A15C + k * 10);
+			UINT32 a = ((UINT32)Cps3MainWord(0x0206A184 + k * 16) << 16) | Cps3MainWord(0x0206A186 + k * 16);
+			UINT32 b = ((UINT32)Cps3MainWord(0x0206A188 + k * 16) << 16) | Cps3MainWord(0x0206A18A + k * 16);
+			if (a) w8 = (UINT16)(((INT32)(a + 0xDC000000u) >> 12) & 127);
+			if (b) w8 |= (UINT16)(((INT32)(b + 0xDC000000u) >> 4) & 0x7F00);
+			Cps3NextLatchRegs[9 + k * 4] = ((UINT32)w4 << 16) | w6;
+			Cps3NextLatchRegs[10 + k * 4] = ((UINT32)w8 << 16) | (RamVReg[10 + k * 4] & 0xffff);
+		}
+		// check (log only): what the previous picture drew against what this frame's handler wrote
+		static UINT32 prevPred[24]; static INT32 havePrev = 0; static UINT32 prevFrame = 0;
+		if (havePrev && prevFrame + 1 == (UINT32)nCurrentFrame) {
+			for (INT32 w = 0; w < 24; w++) {
+				if (w >= 8 && ((w - 8) & 3) == 3) continue;
+				if (prevPred[w] != RamVReg[w]) BvLogLine(BVK_PREDICT, "register word %d: drawn %08X, written %08X", w, prevPred[w], RamVReg[w]);
+			}
+		}
+		memcpy(prevPred, Cps3NextLatchRegs, sizeof prevPred); havePrev = 1; prevFrame = (UINT32)nCurrentFrame;
 	}
 	return Cps3NextLatchRegs;
 }
@@ -1960,7 +2457,7 @@ static void Cps3PresentApplyBatch()
 {
 	Cps3PresentSpans = 0;
 	Cps3PresentBatchRequests = 0;
-	if (dma_timer > 0 || (dma_status & 6) || Cps3MainLong(0x0207603C)) return;
+	if ((bvOn ? BvBusyPure() : (dma_timer > 0 || (dma_status & 6))) || Cps3MainLong(0x0207603C)) return;
 	UINT32 half = Cps3MainLong(0x02078A3C);
 	if (half > 1) return;
 	UINT32 count = Cps3MainLong(0x0207803C + half * 4);
@@ -2072,6 +2569,15 @@ static void Cps3PresentLatchLog()
 	Cps3PresentHashes('L', SprList, RamVRegBuf);
 }
 
+// diagnostic (INFINITE_CPS3_PICTURE_CHECK), T-1427 PV N1 / N2: a record of a shape that is on no film is drawn by the nearest law and named here
+static void PkUnproven(UINT32 tile, UINT32 size, INT32 cols, INT32 rows, INT32 w, INT32 h, INT32 fx, INT32 fy)
+{
+	const INT32 with = (size & 0x0300) == 0x0300;
+	if ((!with && (fy || (fx && cols * rows == 1))) || (cols == 1 && w > 32 && w < 64 && w != 48) || (cols == 2 && w == 128) || (rows == 2 && h > 64)
+		|| (rows == 1 && h > 32 && h != 34 && h != 48 && h != 64 && h != 128))
+		if (PkNew(5 + (fx | fy << 1), tile, size)) fprintf(pkFile, "U %u %04X %08X mirrored %d%d %s\n", (UINT32)nCurrentFrame, tile, size, fx, fy, with ? "with 0300" : "without 0300");
+}
+
 INT32 DrvCps3Draw()
 {
 	UINT32 fullscreenzoom = RamVReg[ 6 * 4 + 3 ] & 0xff;
@@ -2102,11 +2608,37 @@ INT32 DrvCps3Draw()
 		}
 	}
 	
+	// Board: like the scrolls and the tilemap words (Cps3PredictNextLatchRegs), the zoom belongs to the next VBlank handler: it
+	// latches the list (0613696C) and then stores the zoom words from 0200DCB4 when byte 0200DCD0 is set (06005FB8), before the
+	// scan-out. Without it a moving zoom stands one frame behind its own picture.
+	if (bvOn && Cps3PresentationMode() >= 2 && RamMain[(0x0200DCD0 - 0x02000000) ^ 3]) fullscreenzoom = Cps3MainWord(0x0200DCBA) & 0xff;
 	if (fullscreenzoom > 0x80) fullscreenzoom = 0x80;
 	UINT32 fsz = (fullscreenzoom << (16 - 6));
 	
 	cps3_gfx_max_x = ((cps3_gfx_width * fsz)  >> 16) - 1;	// 384 ( 496 for SFIII2 Only)
 	cps3_gfx_max_y = ((cps3_gfx_height * fsz) >> 16) - 1;	// 224
+	// Board: the two line counters of a zoomed picture (bvRowS above). The text layer is not zoomed.
+	bvZoomed = bvOn && fsz && fsz != 0x10000;
+	if (bvZoomed) {
+		cps3_gfx_max_y = cps3_gfx_height - 1;
+		for (INT32 p = 0; p < 224; p++) {
+			bvRowS[p] = (INT16)((INT32)(((p + 19) * fsz) >> 16) - 19);
+			bvRowM[p] = (INT16)((INT32)(((p + 20) * fsz) >> 16) - 20);
+		}
+	}
+	// Board, MONITOR FLIP (T-1203; chapter 0E of probe 2b, both films of 12-24): register 040C0068 bit 0080 turns the picture. The chip
+	// counts its lines and columns as always (c = floor((q + 19) z / 64) on drawn line q for the sprites, q + 20 for the maps) and
+	// runs through the scene the other way: sprites show line -20 - c, maps -21 - c, column 383 - floor(j z / 64); the game adds
+	// 262 to the sprites' and 264 to the maps' scroll for it. Here the scene is drawn upright with those two taken off again, and the
+	// finished picture, text layer included, is turned at the end.
+	const bool bvFlip = bvOn && fsz && (RamVReg[0x68 / 4] & 0x00800000);
+	if (bvFlip) {
+		cps3_gfx_max_x = cps3_gfx_width - 1;
+		if (bvZoomed) for (INT32 p = 0; p < 224; p++) {
+			bvRowS[p] = (INT16)(242 - (INT32)(((223 - p + 19) * fsz) >> 16));
+			bvRowM[p] = (INT16)(243 - (INT32)(((223 - p + 20) * fsz) >> 16));
+		}
+	}
 
 	if (nBurnLayer & 1)
 	{
@@ -2132,9 +2664,18 @@ INT32 DrvCps3Draw()
 	if (nPresent == 3) { cramTrackingActive = false; Cps3PresentApplyBatch(); }
 	UINT32 *SprSrc = ((nPresent || (cps3_fake_dip & 1)) ? RamSpr : SprList);
 	UINT32 *presentRegs = (nPresent >= 2) ? Cps3PredictNextLatchRegs() : (nPresent ? RamVReg : RamVRegBuf);
+	if (bvFlip) {
+		static UINT32 turned[0x40];
+		memcpy(turned, presentRegs, 8 * 4);
+		memcpy(turned + 8, (nPresent >= 2 ? presentRegs : RamVReg) + 8, 0x38 * 4);
+		for (INT32 k = 0; k < 8; k++) turned[k] = (turned[k] & 0xffff0000) | ((turned[k] - 262) & 0x3ff);
+		for (INT32 k = 8; k < 24; k += 4) turned[k] = (turned[k] & 0xffff0000) | ((turned[k] - 264) & 0x3ff);
+		presentRegs = turned;
+	}
 	if (Cps3PresentLog) Cps3PresentHashes('P', SprSrc, presentRegs);
 
 	// Draw Sprites
+	memset(lnTile, 0, sizeof lnTile); memset(lnLays, 0, sizeof lnLays); lnN = 0;
 	{
 		for (INT32 i=0x00000/4;i<0x2000/4;i+=4) {
 
@@ -2188,6 +2729,7 @@ INT32 DrvCps3Draw()
 				INT32 xsize2 = ((value3 & 0x00000003)>>0);
 				UINT32 xinc,yinc;
 
+				LnFlush();
 				if (ysize2==0) continue;
 
 				if (xsize2==0)
@@ -2195,24 +2737,83 @@ INT32 DrvCps3Draw()
 					if (nBurnLayer & 1)
 					{
 						INT32 tilemapnum = ((value3 & 0x00000030)>>4);
-						UINT32 * regs = (nPresent >= 2 ? presentRegs : RamVReg) + 8 + tilemapnum * 4;
+						UINT32 * regs = ((nPresent >= 2 || bvFlip) ? presentRegs : RamVReg) + 8 + tilemapnum * 4;
 
-						for (yy = 0; yy <= ysizedraw2; yy++)
+						if (bvZoomed) {
+							// the record's lines are counted by the sprites' counter (LIKELY: it stands in their list), the map's by its own
+							for (INT32 p = 0; p < 224; p++) {
+								if (((bvRowS[p] + 19 + ypos2 + gscrolly) & 0x3ff) > ysizedraw2) continue;
+								cps3_draw_tilemapsprite_line(bvRowM[p], p, regs);
+								if (((bvRowS[p] + 19 + ypos2 + gscrolly) & 0x3ff) < ysizedraw2) LnMap(p, regs);
+								if (pkFile && (regs[1] & 0x8000)) PkMapLine(bvRowS[p], tilemapnum);
+							}
+						} else for (yy = 0; yy <= ysizedraw2; yy++)
 						{
 							INT32 cury_pos = ypos2 + gscrolly - yy;
 							cury_pos = ~cury_pos;
 							cury_pos -= 18;
 							cury_pos &= 0x3ff;
 
-							if (cury_pos >= 0 && cury_pos <= cps3_gfx_max_y+1)
-								cps3_draw_tilemapsprite_line(cury_pos, regs);
+							if (cury_pos >= 0 && cury_pos <= cps3_gfx_max_y+1) {
+								cps3_draw_tilemapsprite_line(cury_pos, cury_pos, regs);
+								if (yy < ysizedraw2) LnMap(cury_pos, regs);
+								if (pkFile && (regs[1] & 0x8000)) PkMapLine(cury_pos, tilemapnum);
+							}
 						}
 					}
 				} else {
 					if (~nSpriteEnable & 1) continue;
+					LnRecord(SprSrc + i, SprSrc + start + j, gscrolly);
+					if (pkFile) PkRecord(SprSrc + i, SprSrc + start + j, gscrollx, gscrolly);
+					if (pkFile) PkUnproven(tileno, value3, tilestable[xsize2], tilestable[ysize2], xsizedraw2, ysizedraw2, flipx ^ global_xflip, flipy ^ global_yflip);
+
+					if (bvOn && (value3 & 0x0300) != 0x0300) {
+						// T-1427 PV N1. A record WITHOUT Capcom's 0x0300 (the 1.2 game writes none; probe 1, live 1.1 and older builds do) stands with
+						// its top-left AT its position; for the rest it is drawn like one with 0x0300: n = columns x rows tiles from the first
+						// one rounded down to a multiple of n, at the size asked, mirrored in place. One law for the unzoomed (lane F's F6, F8, F26),
+						// the zoomed and the flipped (the roll's leaves and EVENTS' plates on probe 1's film: rows N1, F14; G7 of its panel 2: F8).
+						// NOT on any film: mirrored top to bottom; one tile alone mirrored: drawn by the same law, named in the board log.
+						const INT32 fx = flipx ^ global_xflip, fy = flipy ^ global_yflip;
+						const INT32 cols = tilestable[xsize2], rows = tilestable[ysize2], n = cols * rows;
+						INT32 bx = (xpos + xpos2 + gscrollx) & 0x3ff; if (bx & 0x200) bx -= 0x400;
+						INT32 by = (0x3ff - (ypos + ypos2 + gscrolly) - 18) & 0x3ff; if (by & 0x200) by -= 0x400;
+						if (fy || (fx && n == 1)) BvLogLine(BVK_RECORD_FLIP, "tile %05X size %08X", tileno, value3);
+						else if (fx || (n > 1 && (xsizedraw2 != 16 * cols || ysizedraw2 != 16 * rows))) BvLogLine(BVK_RECORD, "tile %05X size %08X", tileno, value3);
+						UINT32 first = tileno & ~(UINT32)(n - 1);
+						cps3_drawrecord_board(first, cols, rows, whichpal ? global_pal : pal, fx, fy, bx, by,
+							xsizedraw2, rows == 1 ? ((ysizedraw2 - 1) & 31) + 1 : ysizedraw2,
+							(whichbpp ? global_bpp : bpp) ? 6 : 8,
+							(global_alpha || alpha) ? CPS3_TRANSPARENCY_PEN_INDEX_BLEND : CPS3_TRANSPARENCY_PEN_INDEX);
+						continue;
+					}
 
 					ysize2 = tilestable[ysize2];
 					xsize2 = tilestable[xsize2];
+
+					if (bvOn) {
+						// board (T-1198; probe 2b's panels 5 and 6 and the game on both films of 12-24): a record of n = columns x rows
+						// tiles starts at its tile number rounded DOWN to a multiple of n, with Capcom's 0x0300 as without: tile
+						// (first & ~(n - 1)) + k. Capcom's own records all start on a multiple. n = 32 and 64 are not measured.
+						const INT32 n = xsize2 * ysize2;
+						tileno &= ~(UINT32)(n - 1);
+						if (bvZoomed || xsizedraw2 != 16 * xsize2 || ysizedraw2 != 16 * ysize2) {
+							// drawn at another size than its tiles (or in a zoomed picture): left and top = the middle less half the size, an odd size rounded UP,
+							// flipped or not (lane F0's F0-8, FIGHT! on both films; the stock driver rounds the height down, and the width
+							// down when flipped). One tile alone counts its size modulo 32 at the place of the size asked (panel 2: 48 asked
+							// draws 16, 64 asked 31). A tile
+							// of a larger record over 32 pixels is not measured (none in the tour).
+							const INT32 fx = flipx ^ global_xflip, fy = flipy ^ global_yflip;
+							INT32 bx = (xpos + xpos2 + gscrollx + 1 - (xsizedraw2 + 1) / 2) & 0x3ff;
+							INT32 by = (0x3ff - (ypos + ypos2 + gscrolly) - 17 - (ysizedraw2 + 1) / 2) & 0x3ff;
+							if (bx & 0x200) bx -= 0x400;
+							if (by & 0x200) by -= 0x400;
+							cps3_drawrecord_board(tileno, xsize2, ysize2, whichpal ? global_pal : pal, fx, fy, bx, by,
+								xsizedraw2, n == 1 ? ((ysizedraw2 - 1) & 31) + 1 : ysizedraw2,
+								(whichbpp ? global_bpp : bpp) ? 6 : 8,
+								(global_alpha || alpha) ? CPS3_TRANSPARENCY_PEN_INDEX_BLEND : CPS3_TRANSPARENCY_PEN_INDEX);
+							continue;
+						}
+					}
 
 					xinc = ((xsizedraw2)<<16) / ((xsize2));
 					yinc = ((ysizedraw2)<<16) / ((ysize2));
@@ -2253,6 +2854,7 @@ INT32 DrvCps3Draw()
 						count = 0;
 						for (xx=0;xx<xsize2+1;xx++) {
 							INT32 current_xpos;
+							lnCol = flipx ? xsize2 - xx : xx;
 
 							if (!flipx) current_xpos = (xpos + xpos2 + ((xx * xinc) >> 16));
 							else current_xpos = (xpos + xpos2 - ((xx * xinc) >> 16));
@@ -2287,15 +2889,91 @@ INT32 DrvCps3Draw()
 		}
 	}
 	
+	LnFlush();
+	if (pkFile) PkPicture(fullscreenzoom);   // diagnostic only
+	if (!pBurnDraw) { bvAlarmN = 0; if (nPresent == 3) { Cps3PresentRestore(); cramTrackingActive = cramTracked; CramCheck(); } return 0; }   // the picture check alone
+
+	if (bvAlarmN) {
+		// board mode: the unmeasured records' boxes, flat, over every sprite and tilemap (nothing blends into them:
+		// pen 0x20000 is past the colour memory, the layer-off pen of the stock driver, here the alarm colour)
+		Cps3CurPal[0x20000] = BurnHighCol(0xff, 0x00, 0xff, 0);
+		for (INT32 k = 0; k < bvAlarmN; k++) {
+			INT32 x0 = bvAlarm[k][0], y0 = bvAlarm[k][1], x1 = x0 + bvAlarm[k][2], y1 = y0 + bvAlarm[k][3];
+			if (x0 < 0) x0 = 0;
+			if (y0 < 0 && !bvZoomed) y0 = 0;
+			if (x1 > cps3_gfx_max_x + 1) x1 = cps3_gfx_max_x + 1;
+			if (y1 > cps3_gfx_max_y + 1 && !bvZoomed) y1 = cps3_gfx_max_y + 1;
+			for (INT32 y = 0; y <= cps3_gfx_max_y; y++) if ((bvZoomed ? bvRowS[y] : y) >= y0 && (bvZoomed ? bvRowS[y] : y) < y1) for (INT32 x = x0; x < x1; x++) RamScreen[y * 1024 + x] = 0x20000;
+		}
+		bvAlarmLast = bvAlarmN;
+		bvAlarmN = 0;
+	} else bvAlarmLast = 0;
+
+	if (bvOn && bvTrN && BvTrOn()) {
+		// diagnostic (lane E, F16 / F17): the composed index picture, the registers drawn and the colour words
+		static const char *sd = NULL; static INT32 sdTried = 0;
+		if (!sdTried) { sdTried = 1; sd = getenv("INFINITE_CPS3_SCREEN_DUMP"); }
+		if (sd && *sd) {
+			char fn[512]; snprintf(fn, sizeof fn, "%s_%u.bin", sd, (UINT32)nCurrentFrame);
+			FILE *f = fopen(fn, "wb");
+			if (f) {
+				UINT32 hdr[4] = { 0x45534344u, (UINT32)nCurrentFrame, (UINT32)nPresent, (UINT32)cps3_gfx_width };
+				fwrite(hdr, 4, 4, f);
+				fwrite(presentRegs, 4, 64, f); fwrite(RamVReg, 4, 64, f); fwrite(RamVRegBuf, 4, 64, f);
+				for (INT32 y = 0; y < 224; y++) fwrite(RamScreen + y * 1024, 4, 512, f);
+				fwrite(RamPal, 2, 0x20000, f);
+				fwrite(SprSrc, 4, 0x80000 / 4, f);
+				fclose(f);
+			}
+		}
+	}
+
+	if (bvOn) {
+		// diagnostic (lane E, 12-17, G3 N2): INFINITE_CPS3_PALCHECK=FILE: the host colours against the colour memory at the
+		// picture (pens whose cached colour is not their colour word's), one line a frame with the first pens
+		static FILE *pcf = NULL; static INT32 pcTried = 0;
+		if (!pcTried) { pcTried = 1; const char *e = getenv("INFINITE_CPS3_PALCHECK"); if (e && *e) pcf = fopen(e, "w"); }
+		if (pcf) {
+			UINT32 n = 0; char buf[400]; INT32 at = 0;
+			for (INT32 i = 0; i < 0x20000; i++) {
+#ifdef LSB_FIRST
+				INT32 data = RamPal[i ^ 1];
+#else
+				INT32 data = RamPal[i];
+#endif
+				INT32 r = (data & 0x001F) << 3, g = (data & 0x03E0) >> 2, bb = (data & 0x7C00) >> 7;
+				r |= r >> 5; g |= g >> 5; bb |= bb >> 5;
+				UINT16 want = (UINT16)BurnHighCol(r, g, bb, 0);
+				if (Cps3CurPal[i] != want) {
+					if (n < 8 && at < 300) at += snprintf(buf + at, sizeof buf - at, " %05X:%04X/%04X/%04X", i, data & 0xffff, Cps3CurPal[i], want);
+					n++;
+				}
+			}
+			if (n) { fprintf(pcf, "frame %u pens %u%s\n", (UINT32)nCurrentFrame, n, buf); fflush(pcf); }
+			{
+				UINT32 hi = 0, v0 = 0, vmin = 0xffffffffu, vmax = 0;
+				for (INT32 y = 0; y <= cps3_gfx_max_y; y++) for (INT32 x = 0; x <= cps3_gfx_max_x; x++) {
+					const UINT32 v = RamScreen[y * 1024 + x];
+					if (v >= 0x20000) { if (!hi) v0 = v; hi++; if (v < vmin) vmin = v; if (v > vmax) vmax = v; }
+				}
+				if (hi) { fprintf(pcf, "frame %u pixels with pen >= 0x20000: %u (first %X, %X-%X), alarm boxes %d, layers %X\n", (UINT32)nCurrentFrame, hi, v0, vmin, vmax, bvAlarmLast, nBurnLayer); fflush(pcf); }
+			}
+		}
+	}
+
 	{
 		UINT32 srcx, srcy = 0;
 		UINT32 * srcbitmap;
 		UINT16 * dstbitmap = (UINT16 * )pBurnDraw;
 
 		for (INT32 rendery=0; rendery<224; rendery++) {
-			srcbitmap = RamScreen + (srcy >> 16) * 1024;
+			srcbitmap = RamScreen + (bvZoomed ? rendery : (srcy >> 16)) * 1024;
 			srcx=0;
-			for (INT32 renderx=0; renderx<cps3_gfx_width; renderx++, dstbitmap ++) {
+			if (bvFlip) for (INT32 j = cps3_gfx_width - 1; j >= 0; j--) {	// j: the column as the turned beam counts it
+				const INT32 x = cps3_gfx_width - 1 - (INT32)((j * fsz) >> 16);
+				*dstbitmap++ = Cps3CurPal[ x >= 0 ? srcbitmap[x] : 0 ];
+			}
+			else for (INT32 renderx=0; renderx<cps3_gfx_width; renderx++, dstbitmap ++) {
 				*dstbitmap = Cps3CurPal[ srcbitmap[srcx>>16] ];
 				srcx += fsz;
 			}
@@ -2321,13 +2999,13 @@ INT32 DrvCps3Draw()
 
 			for (INT32 x = 0; x < 64; x++, count++) {
 				UINT32 data = RamSS[count]; // +0x800 = 2nd bank, used on sfiii2 intro..
-				UINT32 tile = (data >> 16) & 0x1ff;
+				UINT32 tile = bvOn ? (((data >> 16) & 0xff) | ((data & 1) << 8)) : ((data >> 16) & 0x1ff);   // board: T1/T2
 				INT32 pal = (data & 0x003f) >> 1;
 				INT32 flipx = data & 0x0080;
 				INT32 flipy = data & 0x0040;
 				pal += ss_pal_base << 5;
 
-				if (tile == 0) continue; // ok?
+				if (!bvOn && tile == 0) continue; // C14 (T-1455): real CPS3 silicon renders SS tile 0 (64/64 exact match)
 
 				tile+=0x200;
 
@@ -2337,8 +3015,36 @@ INT32 DrvCps3Draw()
 			}
 		}
 	}
+	if (bvFlip) {
+		for (UINT16 *a = (UINT16 *)pBurnDraw, *b = a + cps3_gfx_width * 224 - 1; a < b; a++, b--) { const UINT16 t = *a; *a = *b; *b = t; }
+	}
 	if (nPresent == 3) { Cps3PresentRestore(); cramTrackingActive = cramTracked; CramCheck(); }
 	return 0;
+}
+
+// diagnostic (INFINITE_CPS3_PICTURE_CHECK): the line's tiles of this picture, and with a line of 152 or more the dots that go missing
+static void LnCheck()
+{
+	static UINT16 pic[3][384 * 224];
+	UINT8 *b0 = pBurnDraw; const INT32 p0 = nBurnPitch, q0 = nBurnBpp, l0 = lnLimit, lc0 = lnLayCost; FILE *k0 = pkFile;
+	INT32 at = 0, band = 0, cut = 0; UINT32 gone[2] = { 0, 0 };
+	pkFile = NULL; nBurnPitch = 768; nBurnBpp = 2;
+	pBurnDraw = (UINT8 *)pic[0]; lnLimit = 0; lnLayCost = 0; DrvCps3Draw();
+	for (INT32 p = 0; p < 224; p++) { if (lnTile[p] > lnTile[at]) at = p; band += lnTile[p] >= 152 && lnTile[p] <= 160; cut += lnTile[p] > 160; }
+	if (band + cut) {
+		fprintf(k0, "T %u %d@%d/%d band %d cut %d gone", (UINT32)nCurrentFrame, lnTile[at], at, lnLays[at], band, cut);
+		static INT32 t[224], l[224]; memcpy(t, lnTile, sizeof t); memcpy(l, lnLays, sizeof l);
+		for (INT32 j = 0; j < 2; j++) {
+			pBurnDraw = (UINT8 *)pic[1 + j]; lnLimit = j ? LN_BOARD : 151; lnLayCost = j ? 1 : 0; DrvCps3Draw();
+			for (INT32 i = 0; i < 384 * 224; i++) gone[j] += pic[0][i] != pic[1 + j][i];
+			fprintf(k0, " %u", gone[j]);
+		}
+		fprintf(k0, " |");
+		for (INT32 p = 0, q; p < 224; p = q) { for (q = p + 1; q < 224 && t[q] == t[p] && l[q] == l[p]; q++) {} if (t[p] >= 152) fprintf(k0, " %d-%d=%d/%d", p, q - 1, t[p], l[p]); }
+		fputc('\n', k0);
+	}
+	pBurnDraw = b0; nBurnPitch = p0; nBurnBpp = q0; lnLimit = l0; lnLayCost = lc0; pkFile = k0;
+	memset(pkBl, 0, sizeof pkBl); pkPen = 0;
 }
 
 INT32 cps3Frame()
@@ -2413,12 +3119,34 @@ INT32 cps3Frame()
 	Cps3PresentLatched = 0;
 
 	INT32 nInterleave = 4;
-	INT32 nCyclesTotal[1] = { (INT32)(25000000.0 / BurnGetRefreshRate()) };
+	// board mode: authentic factory 25.000 MHz (419,467 clks) or repro 24.576 MHz (412,353 clks via INFINITE_CPS3_CLOCK=24)
+	INT32 nCyclesTotal[1] = { bvOn ? bvFrameCycles : (INT32)(25000000.0 / BurnGetRefreshRate()) };
 	INT32 nCyclesDone[1] = { nExtraCycles };
+	cps3SndFrame(bvOn, nCyclesTotal[0]);   // board mode: the sound chip in CPU time (lane A's rule)
 
 	if (Sh2GetCps3Timing()) Sh2CarryCycles(nExtraCycles); else Sh2Idle(nExtraCycles);
 	palette_dmas = 0;
 
+	if (bvOn) {
+		if (bvBusHung) {
+			Sh2Idle(nCyclesTotal[0] - Sh2TotalCycles());
+		} else {
+			for (INT32 i = 0; i < nInterleave && !bvBusHung; i++) {
+				const INT32 target = (i + 1) * nCyclesTotal[0] / nInterleave;
+				while (Sh2TotalCycles() < target && !bvBusHung) {
+					INT32 run = target - Sh2TotalCycles();
+					if (bv.pend) {
+						INT32 d = (INT32)(bv.due - BvNow());
+						if (d <= 0) { BvTick(); continue; }
+						if (d < run) run = d;
+					}
+					nCyclesDone[0] += Sh2Run(run);
+					if (bv.pend && (INT32)(bv.due - BvNow()) <= 0) BvTick();
+				}
+			}
+			if (!bvBusHung) BvTick();
+		}
+	} else
 	for (INT32 i = 0; i < nInterleave; i++)
 	{
 		do {
@@ -2442,7 +3170,7 @@ INT32 cps3Frame()
 			} else cps_int10_cnt++;
 		}
 	}
-	Sh2SetIRQLine(12, CPU_IRQSTATUS_ACK);
+	if (!bvBusHung) Sh2SetIRQLine(12, CPU_IRQSTATUS_ACK);
 
 	nExtraCycles = Sh2TotalCycles() - nCyclesTotal[0];
 
@@ -2453,8 +3181,15 @@ INT32 cps3Frame()
 #endif
 
 	cps3SndUpdate();
+	if (bvOn && cps3SndReKeys != bvSndReKeys) {
+		bvSndReKeys = cps3SndReKeys;
+		BvLogLine(BVK_SND_REKEY, "total %u, voices %04X, written near %08X", bvSndReKeys, cps3SndReKeyVoices, cps3SndReKeyPc);
+	}
 
-	if (pBurnDraw) DrvCps3Draw();
+	if (bvOn && bvArtProg) BvArtLand(BvNow());   // the art data landed by the frame's end, drawn or not (E29)
+
+	if (pkFile && bvOn) LnCheck();   // diagnostic only; before the picture itself
+	if (pBurnDraw || pkFile) DrvCps3Draw();   // pkFile: the picture check reads every frame, shown or not (display only)
 
 	return 0;
 }
@@ -2581,11 +3316,14 @@ INT32 cps3Scan(INT32 nAction, INT32 *pnMin)
 
 		SCAN_VAR(nExtraCycles);
 		SCAN_VAR(infiniteIdle);
+		if (bvOn) SCAN_VAR(bv);        // board mode: the transfers in flight (cps3_board.h)
+		if (bvOn) SCAN_VAR(bvq);       // board mode: the art list's data not yet landed (E29)
 
 		clear_opposite.scan();
 
 		if (nAction & ACB_WRITE) {
 			
+			BvEarlyClear();                // diagnostic: its reads belong to the timeline left
 			// rebuild current palette
 			cps3_palette_change = 1;
 			

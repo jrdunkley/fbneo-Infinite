@@ -803,7 +803,7 @@ static int AppInit()
 	if (speedhack && (!strcmp(speedhack, "0") || !strcmp(speedhack, "1") || !strcmp(speedhack, "2") || !strcmp(speedhack, "3"))) nInfiniteCps3Speedhack = atoi(speedhack);
 	const char *cps3timing = getenv("INFINITE_CPS3_TIMING");
 	if (cps3timing && (!strcmp(cps3timing, "0") || !strcmp(cps3timing, "1"))) nInfiniteCps3Timing = atoi(cps3timing);
-	// Hidden research/client runs have no foreground window to regain focus.
+	// Hidden our notes runs have no foreground window to regain focus.
 	bInfiniteHiddenLaunch = nAppShowCmd == SW_HIDE && CmdLineIsLaunch();
 	if (bInfiniteHiddenLaunch) bAutoPause = 0;
 	if (bInfiniteHiddenLaunch && nVidFullscreen) InfiniteRefuseHiddenFullscreen("config");

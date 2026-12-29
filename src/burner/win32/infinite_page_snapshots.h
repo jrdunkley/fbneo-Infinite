@@ -14,6 +14,8 @@ static QuarkPageOwner* quarkPageOwners;
 static void* quarkPageCram;
 static bool quarkPagesClosed,quarkPagesRestoring;
 static unsigned long long quarkPageGeneration=1,quarkPageSaves,quarkPageLoads,quarkPageExports,quarkPageFallbacks;
+static unsigned long long quarkPageRunAheadSaves,quarkPageRunAheadLoads;
+extern bool InfiniteSettlesImage();
 #ifdef INFINITE_CRAM_CRC_TEST_EXPORTS
 static bool quarkPageManualTest;
 #endif
@@ -31,7 +33,8 @@ static void QuarkPageChanged(unsigned off,unsigned bytes,unsigned kind){
 }
 static bool QuarkPagesWanted(){
     const char* option=getenv("INFINITE_CRAM_PAGES");
-    if((option&&strcmp(option,"1"))||!quarkPageGeneration||InfiniteMenuRunAheadFrames()!=0||!QuarkTimingVersion())return false;
+    // Run-ahead over a full state would mark all 8 MiB of character RAM at every drawn frame, so there GGPO's states stay full too.
+    if((option&&strcmp(option,"1"))||!quarkPageGeneration||(InfiniteMenuRunAheadFrames()!=0&&!InfiniteSettlesImage())||!QuarkTimingVersion())return false;
 #ifdef INFINITE_CRAM_CRC_TEST_EXPORTS
     if(quarkPageManualTest)return true;
 #endif
@@ -103,6 +106,7 @@ static void QuarkPageVerify(QuarkPageOwner* n,UINT32 expected){
     free(full);free(materialized);
 }
 #endif
+// checksum NULL: run-ahead's own state, held for the rest of one drawn frame; nobody compares it, so it gets no CRC.
 static bool QuarkTrySavePages(unsigned char** buffer,int* length,int* checksum){
     if(!QuarkPagesWanted()||nQuarkCramOffset<0||!nQuarkCramData)return false;
     if(quarkPagesClosed)return false;
@@ -128,6 +132,10 @@ static bool QuarkTrySavePages(unsigned char** buffer,int* length,int* checksum){
     UINT32 envelope[8]={0x31565049,quarkPageEnvelope,UINT32(n->handle),UINT32(n->handle>>32),
         UINT32(n->generation),UINT32(n->generation>>32),UINT32(n->canonical),n->layout};
     memcpy(n->buffer,envelope,sizeof(envelope));
+    if(!checksum){
+        n->next=quarkPageOwners;quarkPageOwners=n;
+        *buffer=n->buffer;*length=n->bytes;++quarkPageRunAheadSaves;return true;
+    }
     UINT32 crc=InfiniteCrc32(0,n->buffer+quarkPageEnvelope,n->prefix);
     crc=UINT32(crc32_combine(crc,cram,PV_CRAM_BYTES));
     crc=InfiniteCrc32(crc,n->buffer+quarkPageEnvelope+n->prefix,n->suffix);
@@ -143,7 +151,7 @@ static const unsigned char* QuarkPageField(QuarkPageOwner* n,int offset,unsigned
     else{if(offset<n->prefix+PV_CRAM_BYTES)return NULL;offset-=PV_CRAM_BYTES;}
     return n->buffer+quarkPageEnvelope+offset;
 }
-static bool QuarkLoadPages(QuarkPageOwner* n,int length){
+static bool QuarkLoadPages(QuarkPageOwner* n,int length,bool runAhead=false){
     if(!QuarkPageEnvelopeValid(n,length)||quarkPagesClosed||n->generation!=quarkPageGeneration||
         n->driver!=int(nBurnDrvActive)||n->timing!=QuarkTimingVersion()||n->audio!=cps3SndStateVersion()||n->layout!=QuarkLayoutTag()||
         n->canonical!=ggpo_state_header_size+nQuarkPayloadSize||n->prefix!=ggpo_state_header_size+nQuarkCramOffset||quarkPageCram!=nQuarkCramData)return false;
@@ -158,6 +166,7 @@ static bool QuarkLoadPages(QuarkPageOwner* n,int length){
     if(pv_restore(quarkPages,n->handle,NULL,NULL)!=PV_OK)return false;
     InfiniteCramTrackingRebase();quarkPagesRestoring=true;bool ok=QuarkPageScan(n,true);quarkPagesRestoring=false;
     if(!ok)ExitProcess(190); // layout was preflighted; never continue a partial load
+    if(runAhead){++quarkPageRunAheadLoads;return true;}
     ++quarkPageLoads;++nRollbackCount;return true;
 }
 static void QuarkFreePages(void* buffer){
@@ -171,8 +180,8 @@ static void QuarkClosePages(){
     if(!quarkPages)return;
     PvStats stats={};pv_stats(quarkPages,&stats);
     FILE*f=getenv("INFINITE_PAGE_STATS")?fopen("page_snapshot_stats.json","w"):NULL;
-    if(f){fprintf(f,"{\"saves\":%llu,\"loads\":%llu,\"exports\":%llu,\"fallbacks\":%llu,\"owners_at_close\":%llu,\"peak_store_bytes\":%llu,\"page_saves\":%llu,\"full_fallback_saves\":%llu,\"restored_pages\":%llu}\n",
-        quarkPageSaves,quarkPageLoads,quarkPageExports,quarkPageFallbacks,stats.owners,stats.peak_allocated_bytes,stats.save_pages,stats.save_full,stats.restored_pages);fclose(f);}
+    if(f){fprintf(f,"{\"saves\":%llu,\"loads\":%llu,\"exports\":%llu,\"fallbacks\":%llu,\"owners_at_close\":%llu,\"peak_store_bytes\":%llu,\"page_saves\":%llu,\"full_fallback_saves\":%llu,\"restored_pages\":%llu,\"runahead_saves\":%llu,\"runahead_loads\":%llu}\n",
+        quarkPageSaves,quarkPageLoads,quarkPageExports,quarkPageFallbacks,stats.owners,stats.peak_allocated_bytes,stats.save_pages,stats.save_full,stats.restored_pages,quarkPageRunAheadSaves,quarkPageRunAheadLoads);fclose(f);}
     if(quarkPageOwners||stats.owners)ExitProcess(192);
     if(!quarkPagesClosed)InfiniteCramTracking(quarkPageCram,NULL);
     if(pv_destroy(quarkPages)!=PV_OK)ExitProcess(193);

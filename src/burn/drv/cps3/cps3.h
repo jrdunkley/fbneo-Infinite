@@ -45,6 +45,9 @@ void cps3SndSetRoute(INT32 nIndex, double nVolume, INT32 nRouteDir);
 void cps3SndReset();
 void cps3SndExit();
 void cps3SndUpdate();
+void cps3SndFrame(INT32 board, INT32 frameCycles);   // board mode on / off and this frame's CPU clocks
+void cps3SndBoard(INT32 board);                      // the same switch at the driver's start
+extern UINT32 cps3SndReKeys, cps3SndReKeyPc, cps3SndReKeyVoices;
 
 INT32 cps3SndScan(INT32);
 

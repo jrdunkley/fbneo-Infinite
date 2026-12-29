@@ -73,6 +73,8 @@ static inline int DxSetCallback(int (*pCallback)(int))
 	return 0;
 }
 
+static int nDxPushConsecutiveRefills = 0;
+
 static int DxBlankSound()
 {
 	void *pData = NULL, *pData2 = NULL;
@@ -96,6 +98,7 @@ static int DxBlankSound()
 		pdsbLoop->SetCurrentPosition(0);
 		nDxPushRead = 0;
 		nDxPushWrite = 0;
+		nDxPushConsecutiveRefills = 0;
 	}
 
 	return 0;
@@ -107,12 +110,17 @@ static int nDSoundNextSeg = 0;										// We have filled the sound in the loop 
 
 bool bAbortSound = false;
 
-static void DxPushWriteSegment()
+static void DxPushWriteSegment(bool bSilence = false)
 {
 	void *pData1 = NULL, *pData2 = NULL;
 	DWORD nLen1 = 0, nLen2 = 0;
 	if (SUCCEEDED(pdsbLoop->Lock(nDxPushWrite * (nAudSegLen << 2), nAudSegLen << 2, &pData1, &nLen1, &pData2, &nLen2, 0))) {
-		memcpy(pData1, nAudNextSound, nLen1);
+		if (bSilence) {
+			memset(pData1, 0, nLen1);
+			if (pData2 && nLen2) memset(pData2, 0, nLen2);
+		} else {
+			memcpy(pData1, nAudNextSound, nLen1);
+		}
 		pdsbLoop->Unlock(pData1, nLen1, pData2, nLen2);
 		nDxPushWrite = (nDxPushWrite + 1) % nDxPushCount;
 	}
@@ -126,8 +134,10 @@ static int DxPushSoundCheck()
 
 	int nDiff = DxPushBufferDiff(nDxPushWrite, nDxPushRead, nDxPushCount);
 	if (nDiff < 4) {
-		// Close to dry buffers: fill the next segment with the last frame's sound
-		DxPushWriteSegment();
+		// Single-frame glitch conceals with last audio; multi-frame stall writes silence
+		// so a network freeze does not loop a 60 Hz buzz indefinitely.
+		nDxPushConsecutiveRefills++;
+		DxPushWriteSegment(nDxPushConsecutiveRefills >= 2);
 		nDxPushRefills++;
 	}
 
@@ -158,7 +168,8 @@ INT32 DxSoundPushFrame()
 		DspDo(nAudNextSound, nAudSegLen);
 	}
 
-	DxPushWriteSegment();
+	nDxPushConsecutiveRefills = 0;
+	DxPushWriteSegment(false);
 	nDxPushFrames++;
 
 	return 0;

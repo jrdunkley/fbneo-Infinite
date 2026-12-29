@@ -17,6 +17,7 @@ class RCChain {
     IDirect3DTexture9* targets[18][2];
     IDirect3DTexture9* luts[4];
     IDirect3DVertexDeclaration9* declaration;
+    IDirect3DStateBlock9* savedState;
     unsigned widths[18],heights[18];
     unsigned nativeW,nativeH,outputW,outputH,lastFrame;
     int parity;
@@ -47,6 +48,18 @@ class RCChain {
         unbind();
         for(int i=0;i<18;i++)for(int j=0;j<2;j++)if(targets[i][j]){targets[i][j]->Release();targets[i][j]=NULL;}
         nativeW=nativeH=outputW=outputH=0;hasFrame=false;parity=0;
+    }
+    void clearHistory() {
+        unbind();
+        for(int i=0;i<18;i++)if(doubled(i))for(int j=0;j<2;j++)if(targets[i][j]){
+            IDirect3DSurface9* s=NULL;
+            if(SUCCEEDED(targets[i][j]->GetSurfaceLevel(0,&s))){
+                if(SUCCEEDED(device->SetRenderTarget(0,s)))device->Clear(0,NULL,D3DCLEAR_TARGET,0,1,0);
+                s->Release();
+            }
+            if(rcPasses[i].mips)targets[i][j]->GenerateMipSubLevels();
+        }
+        hasFrame=false;parity=0;
     }
     HRESULT allocate(unsigned w,unsigned h,unsigned ow,unsigned oh) {
         if(nativeW==w && nativeH==h && outputW==ow && outputH==oh)return S_OK;
@@ -148,11 +161,11 @@ public:
 #ifdef RC_PROBE
     IDirect3DTexture9* DebugTexture(int i){return targets[i][doubled(i)?(parity^1):0];}
 #endif
-    explicit RCChain(IDirect3DDevice9* d):device(d),declaration(NULL),nativeW(0),nativeH(0),outputW(0),outputH(0),lastFrame(0),parity(0),valid(false),hasFrame(false),dirty(false),custom(false),tuningLoaded(false) {
+    explicit RCChain(IDirect3DDevice9* d):device(d),declaration(NULL),savedState(NULL),nativeW(0),nativeH(0),outputW(0),outputH(0),lastFrame(0),parity(0),valid(false),hasFrame(false),dirty(false),custom(false),tuningLoaded(false) {
         memset(effects,0,sizeof(effects));memset(targets,0,sizeof(targets));memset(luts,0,sizeof(luts));
         assetDirectory[0]=0;lutsDefault=false;for(int i=0;i<RC_OPTION_COUNT;i++)options[i]=rcOptions[i].initial;
     }
-    ~RCChain(){releaseTargets();for(int i=0;i<48;i++)if(effects[i])effects[i]->Release();for(int i=0;i<4;i++)if(luts[i])luts[i]->Release();if(declaration)declaration->Release();}
+    ~RCChain(){if(savedState){savedState->Release();savedState=NULL;}releaseTargets();for(int i=0;i<48;i++)if(effects[i])effects[i]->Release();for(int i=0;i<4;i++)if(luts[i])luts[i]->Release();if(declaration)declaration->Release();}
     void SetOptions(int group,const float* values) {
         if(group<0||group>=5)return;
         for(int j=0;j<4;j++) {
@@ -204,7 +217,7 @@ public:
         return true;
     }
     void releaseLuts(){for(int i=0;i<4;i++){if(luts[i])luts[i]->Release();luts[i]=NULL;}}
-    void OnLostDevice(){releaseTargets();if(lutsDefault)releaseLuts();for(int i=0;i<48;i++)if(effects[i])effects[i]->OnLostDevice();}
+    void OnLostDevice(){if(savedState){savedState->Release();savedState=NULL;}releaseTargets();if(lutsDefault)releaseLuts();for(int i=0;i<48;i++)if(effects[i])effects[i]->OnLostDevice();}
     void OnResetDevice(){for(int i=0;i<48;i++)if(effects[i])effects[i]->OnResetDevice();if(lutsDefault&&valid&&!loadLuts()){valid=false;InfiniteLog("HardFX Arcade RGB lookup textures failed to reload after a device reset");}}
     IDirect3DTexture9* Render(IDirect3DTexture9* input,unsigned w,unsigned h,unsigned ow,unsigned oh,unsigned frame) {
         if(!valid||!input||!w||!h||!ow||!oh)return NULL;
@@ -214,10 +227,11 @@ public:
             if(!loadEffects(directory,24)){valid=false;InfiniteLog("HardFX Arcade RGB tuning assets failed");return NULL;}
             tuningLoaded=true;InfiniteLog("video: Arcade RGB tuning graph loaded");
         }
-        IDirect3DStateBlock9* state=NULL;IDirect3DSurface9* previous=NULL;D3DVIEWPORT9 viewport;
-        if(FAILED(device->CreateStateBlock(D3DSBT_ALL,&state)))return NULL;
+        if(!savedState && FAILED(device->CreateStateBlock(D3DSBT_ALL,&savedState)))return NULL;
+        if(FAILED(savedState->Capture()))return NULL;
+        IDirect3DSurface9* previous=NULL;D3DVIEWPORT9 viewport;
         device->GetRenderTarget(0,&previous);device->GetViewport(&viewport);
-        if(hasFrame && frame<lastFrame)releaseTargets();
+        if(hasFrame && frame<lastFrame)clearHistory();
         HRESULT hr=allocate(w,h,ow,oh);
         // A paused-picture edit replaces this frame using the same prior history.
         // Merely redrawing must never consume another temporal feedback step.
@@ -230,8 +244,13 @@ public:
             hr=device->BeginScene();
             if(SUCCEEDED(hr)){for(int i=0;i<18 && SUCCEEDED(hr);i++)hr=drawPass(i,input,frame);device->EndScene();}
         }
-        device->SetRenderTarget(0,previous);if(previous)previous->Release();device->SetViewport(&viewport);state->Apply();state->Release();
-        if(FAILED(hr)){InfiniteLog("HardFX Arcade RGB rendering failed 0x%08x; using unfiltered frame",(unsigned)hr);valid=false;return NULL;}
+        device->SetRenderTarget(0,previous);if(previous)previous->Release();device->SetViewport(&viewport);savedState->Apply();
+        if(FAILED(hr)){
+            bool transient=(hr==D3DERR_DEVICELOST||hr==D3DERR_DEVICEHUNG||hr==D3DERR_DEVICENOTRESET);
+            InfiniteLog("HardFX Arcade RGB rendering failed 0x%08x%s",(unsigned)hr,transient?" (transient device loss)":"; using unfiltered frame");
+            if(!transient)valid=false;
+            return NULL;
+        }
         dirty=false;hasFrame=true;lastFrame=frame;parity^=1;return targets[17][0];
     }
 };

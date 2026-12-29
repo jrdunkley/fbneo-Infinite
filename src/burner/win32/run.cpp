@@ -38,6 +38,8 @@ INT32 nInfiniteRunLoop = 1;
 static bool bInfiniteLoop = false;			// latched by RunInit
 static double nInfiniteFrameLast = 0;
 static int nInfiniteRunQuark = 1;
+static int nSkipFrames = 0;					// T-1191: undrawn catch-up frames the rift balance asked for
+extern void QuarkRiftReset();				// infinite_quark.cpp
 
 static double InfiniteClockMs()
 {
@@ -60,6 +62,21 @@ bool InfiniteRunLoopWanted()
 	return nInfiniteRunLoop || bInfiniteQuark;
 }
 
+// T-1191: the peer clock balance's actuator, as Fightcade's client behaves (the public fightcade-fbneo source keeps
+// only its nSkipFrames). nMilliFrames is a third of the measured rift between the two peers, in thousandths of
+// a frame. Positive: this peer is ahead, so the frame clock is held back by that time and RunIdleInfinite idles
+// the session meanwhile. Negative: it is behind and runs twice that, in whole frames, undrawn. The sign is the
+// truncated time's: ms = (int)(mf * 100.0 / nAppVirtualFps).
+void RunAdjustRift(int nMilliFrames)
+{
+	const int ms = (int)((double)nMilliFrames / InfiniteRefreshRate());
+	if (ms < 0) {
+		nSkipFrames = (-nMilliFrames * 2) / 1000;
+	} else {
+		nInfiniteFrameLast += ms;
+	}
+}
+
 // Infinite: fightcade-fbneo's runahead is a frame count (ini key nVidRunahead, 0-3, the player's choice and
 // imported by the client); upstream's bRunAhead is one frame. The count applies in the Infinite loop, not
 // while watching a recorded or relayed session.
@@ -77,6 +94,17 @@ static int InfiniteRunAheadFrames()
 {
 	return RunAheadFrames(bInfiniteLoop);
 }
+
+// A session whose drawn frames are settled first and pictured after (RunFrame). Only there does run-ahead keep its
+// state in the page store (T-1191, infinite_quark.cpp); every other game's run-ahead works on full states as before.
+bool InfiniteSettlesImage()
+{
+	return bInfiniteLoop && bInfiniteQuark && !strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1");
+}
+
+// infinite_quark.cpp. Save: false = not held in pages, take the full state. Load: false = none was held in pages.
+extern bool QuarkRunAheadSave();
+extern bool QuarkRunAheadLoad();
 
 int InfiniteMenuRunAheadFrames()
 {
@@ -345,6 +373,8 @@ int RunFrame(int bDraw, int bPause, int bInput)
 				GetInput(true);					// Update inputs (not during a GGPO rollback)
 			}
 			if (NetworkGetInput()) {			// Synchronize input with GGPO
+				nFramesEmulated--;
+				nCurrentFrame--;
 				return 1;
 			}
 		} else if (kNetGame) {
@@ -381,8 +411,7 @@ int RunFrame(int bDraw, int bPause, int bInput)
 		// Settle corrections against this committed CPS3 step before constructing
 		// its image. Audio keeps its established submission order. No extra poll,
 		// logical frame, presentation queue, or scheduler deadline is introduced.
-		const bool settleImage = bDraw && bInput && bInfiniteLoop && bInfiniteQuark
-			&& !strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1");
+		const bool settleImage = bDraw && bInput && InfiniteSettlesImage();
 		int settledRunAhead = 0;
 		if (bDraw) {                            // Draw Frame
 			if ((bDraw & FFWD_GHOST_FRAME) == 0)
@@ -457,7 +486,9 @@ int RunFrame(int bDraw, int bPause, int bInput)
 			} else {
 				// Preserve the configured future-frame image policy, now starting
 				// from the state settled with all inputs available at this commit.
-				StateRunAheadSave();
+				// GGPO is done with this frame: nothing below calls it before the
+				// state is back, so it never saves or loads a speculative frame.
+				if (!QuarkRunAheadSave()) StateRunAheadSave();
 				INT16* sound = pBurnSoundOut;
 				pBurnSoundOut = NULL;
 				bBurnRunAheadFrame = 1;
@@ -469,7 +500,7 @@ int RunFrame(int bDraw, int bPause, int bInput)
 				VidRedrawStrict();
 				bBurnRunAheadFrame = 0;
 				nCurrentFrame -= settledRunAhead;
-				StateRunAheadLoad();
+				if (!QuarkRunAheadLoad()) StateRunAheadLoad();
 				pBurnSoundOut = sound;
 			}
 		}
@@ -616,11 +647,13 @@ static int RunIdleInfinite()
 	bAppDoStep = 0;
 
 	if (bInfiniteQuark && !kNetSpectator) {
-		// netplay: a late host drops time rather than catching up unless frames may be skipped
-		int skip = bAlwaysDrawFrames ? 0 : nCount;
+		// netplay: a late host drops time rather than catching up unless frames may be skipped. The rift
+		// balance's catch-up frames run either way, drawn frames wanted or not: they level the two peers.
+		int skip = bAlwaysDrawFrames ? nSkipFrames : (nCount > nSkipFrames ? nCount : nSkipFrames);
 		for (int i = skip; i > 0; i--) {
 			RunFrame(0, 0);
 		}
+		nSkipFrames = 0;
 		RunFrame(1, 0);							// End-frame
 	} else {
 		if (bAppDoFast) {						// do more frames
@@ -729,6 +762,8 @@ int RunReset()
 	}
 	nInfiniteFrameLast = InfiniteClockMs();
 	nInfiniteRunQuark = 1;
+	nSkipFrames = 0;
+	QuarkRiftReset();
 	return 0;
 }
 

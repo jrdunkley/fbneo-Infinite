@@ -48,6 +48,16 @@ INT32 Sh2GetCps3Timing();
 UINT32 Sh2Cps3TimingVersion();
 UINT32 Sh2Cps3TimingStateSize();
 void Sh2Cps3TimingFastBoot();
+// (12-17, lane E) where the board timing's clocks go: diagnostic counters only (never emulated state, never in a saved
+// state). Causes and regions as cps3_timing.h BP_* / BR_*. NULL = off (the default).
+#define SH2_BP_CAUSES 13
+#define SH2_BP_REGIONS 13
+struct Sh2BoardProfile {
+	UINT64 instr;                                     // instructions issued
+	UINT64 cycles[SH2_BP_CAUSES][SH2_BP_REGIONS];     // clocks charged by the board model, by cause and region
+	UINT64 count[SH2_BP_CAUSES][SH2_BP_REGIONS];      // events
+};
+void Sh2SetBoardProfile(Sh2BoardProfile *p, void (*onWrite)(UINT32 a, INT32 size));
 
 // Infinite: exact idle-period skip. Each arrival at `pc` (outside a delay slot, r[reg] == reg_value)
 // is compared with the previous arrival in the same Sh2Run. When that fully interpreted period left
@@ -68,12 +78,18 @@ struct Sh2IdleSkip {
 void Sh2SetIdleSkip(const Sh2IdleSkip *skip);   // NULL: off
 
 unsigned int Sh2GetPC(int n);
+unsigned int Sh2GetPR();
+unsigned int Sh2GetR15();
+unsigned int Sh2GetSR();
+unsigned int Sh2OpUses(unsigned short op);
 void Sh2StopRun();
 void Sh2SetVBR(unsigned int i);
 
 void Sh2BurnUntilInt(int);
 
 INT32 Sh2TotalCycles();
+// (12-15) the CPU clock as the FRT counts it, monotonic across frames (wraps at 2^32): the CPS3 board model's time base
+UINT32 Sh2GetBusCycles();
 void Sh2NewFrame();
 void Sh2BurnCycles(int cycles);
 void Sh2Idle(int cycles);

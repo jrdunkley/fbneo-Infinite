@@ -13,6 +13,7 @@ class LolaChain {
     IDirect3DTexture9* targets[7][2];
     IDirect3DTexture9* original;
     IDirect3DVertexDeclaration9* declaration;
+    IDirect3DStateBlock9* savedState;
     unsigned widths[7],heights[7],nw,nh,ow,oh,lastFrame;
     int parity;
     bool hasFrame,valid;
@@ -66,6 +67,17 @@ class LolaChain {
         for(int i=0;i<7;i++)for(int j=0;j<2;j++)if(targets[i][j]){targets[i][j]->Release();targets[i][j]=NULL;}
         if(original){original->Release();original=NULL;}
         nw=nh=ow=oh=0;hasFrame=false;parity=0;
+    }
+    void clearHistory() {
+        unbind();
+        for(int j=0;j<2;j++)if(targets[5][j]){
+            IDirect3DSurface9* s=NULL;
+            if(SUCCEEDED(targets[5][j]->GetSurfaceLevel(0,&s))){
+                if(SUCCEEDED(device->SetRenderTarget(0,s)))device->Clear(0,NULL,D3DCLEAR_TARGET,0,1,0);
+                s->Release();
+            }
+        }
+        hasFrame=false;parity=0;
     }
     HRESULT allocate(unsigned w,unsigned h,unsigned outputW,unsigned outputH) {
         if(nw==w&&nh==h&&ow==outputW&&oh==outputH)return S_OK;
@@ -123,8 +135,8 @@ class LolaChain {
     }
 public:
     IDirect3DTexture9* DebugTexture(int i){return targets[i][i==5?(parity^1):0];}
-    explicit LolaChain(IDirect3DDevice9* d):device(d),original(NULL),declaration(NULL),nw(0),nh(0),ow(0),oh(0),lastFrame(0),parity(0),hasFrame(false),valid(false){memset(effects,0,sizeof(effects));memset(targets,0,sizeof(targets));profInit();}
-    ~LolaChain(){releaseQueries();releaseTargets();for(int i=0;i<7;i++)if(effects[i])effects[i]->Release();if(declaration)declaration->Release();}
+    explicit LolaChain(IDirect3DDevice9* d):device(d),original(NULL),declaration(NULL),savedState(NULL),nw(0),nh(0),ow(0),oh(0),lastFrame(0),parity(0),hasFrame(false),valid(false){memset(effects,0,sizeof(effects));memset(targets,0,sizeof(targets));profInit();}
+    ~LolaChain(){if(savedState){savedState->Release();savedState=NULL;}releaseQueries();releaseTargets();for(int i=0;i<7;i++)if(effects[i])effects[i]->Release();if(declaration)declaration->Release();}
     bool Load(const wchar_t* directory) {
         const wchar_t* names[]={L"encode",L"decode",L"glow-h",L"glow-v",L"beam",L"crt",L"present"};
         for(int i=0;i<7;i++){
@@ -137,15 +149,16 @@ public:
         D3DVERTEXELEMENT9 elems[]={{0,0,D3DDECLTYPE_FLOAT4,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_TEXCOORD,0},{0,16,D3DDECLTYPE_FLOAT2,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_TEXCOORD,1},D3DDECL_END()};
         valid=SUCCEEDED(device->CreateVertexDeclaration(elems,&declaration));return valid;
     }
-    void OnLostDevice(){releaseQueries();releaseTargets();for(int i=0;i<7;i++)if(effects[i])effects[i]->OnLostDevice();}
+    void OnLostDevice(){if(savedState){savedState->Release();savedState=NULL;}releaseQueries();releaseTargets();for(int i=0;i<7;i++)if(effects[i])effects[i]->OnLostDevice();}
     void OnResetDevice(){for(int i=0;i<7;i++)if(effects[i])effects[i]->OnResetDevice();}
     IDirect3DTexture9* Render(IDirect3DTexture9* input,unsigned w,unsigned h,unsigned outputW,unsigned outputH,unsigned frame) {
         if(!valid||!input||!w||!h||!outputW||!outputH)return NULL;
         if(hasFrame&&frame==lastFrame&&w==nw&&h==nh&&outputW==ow&&outputH==oh)return targets[6][0];
-        IDirect3DStateBlock9* state=NULL;IDirect3DSurface9* previous=NULL;D3DVIEWPORT9 viewport;
-        if(FAILED(device->CreateStateBlock(D3DSBT_ALL,&state)))return NULL;
+        if(!savedState&&FAILED(device->CreateStateBlock(D3DSBT_ALL,&savedState)))return NULL;
+        if(FAILED(savedState->Capture()))return NULL;
+        IDirect3DSurface9* previous=NULL;D3DVIEWPORT9 viewport;
         device->GetRenderTarget(0,&previous);device->GetViewport(&viewport);
-        if(hasFrame&&frame<lastFrame)releaseTargets();
+        if(hasFrame&&frame<lastFrame)clearHistory();
         HRESULT hr=allocate(w,h,outputW,outputH);
         if(SUCCEEDED(hr)){
             // Crop the emulator's padded texture once, without resampling.
@@ -160,8 +173,13 @@ public:
                 if(prof)profEnd();
                 device->EndScene();}}
         }
-        unbind();device->SetRenderTarget(0,previous);if(previous)previous->Release();device->SetViewport(&viewport);state->Apply();state->Release();
-        if(FAILED(hr)){InfiniteLog("video: Lola render failed 0x%08x; using unfiltered frame",(unsigned)hr);valid=false;releaseTargets();return NULL;}
+        unbind();device->SetRenderTarget(0,previous);if(previous)previous->Release();device->SetViewport(&viewport);savedState->Apply();
+        if(FAILED(hr)){
+            bool transient=(hr==D3DERR_DEVICELOST||hr==D3DERR_DEVICEHUNG||hr==D3DERR_DEVICENOTRESET);
+            InfiniteLog("video: Lola render failed 0x%08x%s",(unsigned)hr,transient?" (transient device loss)":"; using unfiltered frame");
+            if(!transient){valid=false;releaseTargets();}
+            return NULL;
+        }
         hasFrame=true;lastFrame=frame;parity^=1;return targets[6][0];
     }
 };

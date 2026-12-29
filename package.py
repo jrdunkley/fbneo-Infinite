@@ -16,7 +16,7 @@ def archive(path, prefix, payload):
     # Refuse to overwrite an existing release artifact.
     with zipfile.ZipFile(path, 'x', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for name, data in sorted(payload.items()):
-            info = zipfile.ZipInfo(prefix+'/'+name, (2026,11,9,0,0,0))
+            info = zipfile.ZipInfo(prefix+'/'+name, (2026,12,29,0,0,0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o100644 << 16
             z.writestr(info, data)
@@ -50,7 +50,7 @@ def main():
     source['SOURCE_MANIFEST.json'] = (json.dumps(dict(files={n:sha(b) for n,b in source.items()}), indent=2)+'\n').encode()
     out = ROOT/'dist'
     out.mkdir(exist_ok=False)
-    version = '1.07b'
+    version = '1.2'
     records = [archive(out/f'fbneo-Infinite-{version}-source.zip', 'fbneo-Infinite', source)]
     license_paths = [n for n in source if Path(n).name.lower().startswith(('license','copying'))]
     license_paths += ['src/dep/libs/lua/lua.h','src/dep/libs/zlib/zlib.h','src/dep/libs/libspng/spng.h',

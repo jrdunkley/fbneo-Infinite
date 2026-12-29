@@ -51,6 +51,7 @@ def verify():
                 errors.append(label+': '+rel)  # Never print a matching credential.
     required = ['src/license.txt', 'build.py', 'package.py', 'README.md', 'BUILDING.md',
                 'THIRD_PARTY_NOTICES.md', 'src/burner/win32/page_store.cpp',
+                'src/burn/drv/cps3/cps3_board.h',
                 'src/cpu/sh2/cps3_timing.h', 'support/shaders/arcade_rgb/COPYING',
                 'support/shaders/lola_retro/amiga-1084s/LICENSE']
     errors += ['Missing '+n for n in required if not (ROOT/n).is_file()]
