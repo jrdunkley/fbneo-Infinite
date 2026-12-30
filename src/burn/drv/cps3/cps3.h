@@ -47,6 +47,7 @@ void cps3SndExit();
 void cps3SndUpdate();
 void cps3SndFrame(INT32 board, INT32 frameCycles);   // board mode on / off and this frame's CPU clocks
 void cps3SndBoard(INT32 board);                      // the same switch at the driver's start
+void cps3SndWriteAudioSwitch(UINT16 data);           // 0x05000C02 3-wire serial audio switch (TDA1306T mute / de-emphasis)
 extern UINT32 cps3SndReKeys, cps3SndReKeyPc, cps3SndReKeyVoices;
 
 INT32 cps3SndScan(INT32);

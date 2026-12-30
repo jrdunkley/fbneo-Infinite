@@ -1,14 +1,14 @@
 {
-  "snapshot": "2026-12-29",
-  "release": "1.2",
+  "snapshot": "2026-12-30",
+  "release": "1.2.1",
   "base_project": "https://github.com/finalburnneo/FBNeo",
   "upstream_base_recorded_by_original_import": "dea544b15fe4ade4076a6547403ff667ef0d9d99",
   "fightcade_reference": "https://github.com/fightcadeorg/fightcade-fbneo/tree/c95950140e2424643a0bb589dc444f0defe03155",
-  "provenance_note": "Source snapshot of the Super Street Fighter 3 (Infinite) 1.2 emulator release tree. The upstream import identifiers are historical references; SOURCE_MANIFEST.json identifies every shipped source file by SHA-256. No git ancestry is claimed for the exported snapshot.",
+  "provenance_note": "Standalone silicon-parity release (timing version 0x20261230) built from the Super Street Fighter 3 (Infinite) emulator tree with stock ROM definitions. SOURCE_MANIFEST.json identifies every shipped source file by SHA-256. No git ancestry is claimed for the exported snapshot.",
   "previous_release_executable_sha256": {
-    "release": "1.07b",
-    "x86": "ed79219384da6f8de137a89a862b44f8791a52786443ec6e48eaaa56a27988e7",
-    "x64": "a5695cbee3c2b950548000c69fd66f583a6f40a545417f2be6350bc536712d5c"
+    "release": "1.2",
+    "x86": "602cac39dae5d0bab605c8b25dc29ec55f444ca22840dffcbf3d63cb00948fc8",
+    "x64": "42a1f8eda1f155419c9d1eea873417dca85d316b7b6f3b4cc7b8330610818f06"
   },
   "standalone_changes": [
     "Portable response-file link with Large Address Aware (-Wl,--large-address-aware) for 32-bit Windows builds",
@@ -19,28 +19,5 @@
   "emulator_implementation_unchanged": true,
   "rom_payloads_included": false,
   "closed_runtime_included": false,
-  "infinite_release": {
-    "update": "Super Street Fighter 3 1.2 (2026-12-29)",
-    "timing_version": "0x20261229",
-    "emulator_source": "identical C/C++ implementation (only internal comment paths shortened; code without comments and line counts byte-identical)",
-    "shipped_executables": {
-      "x86": {
-        "base_sha256": "602cac39dae5d0bab605c8b25dc29ec55f444ca22840dffcbf3d63cb00948fc8",
-        "shipped_sha256": "9656340b9c083677fddc98aaf20fffb923c786e30318b781a30f0942d440f331",
-        "bytes": 66297758,
-        "large_address_aware": true,
-        "changed_4byte_fields": 32,
-        "bytes_changed": 128
-      },
-      "x64": {
-        "base_sha256": "42a1f8eda1f155419c9d1eea873417dca85d316b7b6f3b4cc7b8330610818f06",
-        "shipped_sha256": "fa677f2118dfbae219cb16a2d0376ca274437af6c467bd7aa6eceeab535a3288",
-        "bytes": 72231127,
-        "large_address_aware": true,
-        "changed_4byte_fields": 32,
-        "bytes_changed": 128
-      }
-    },
-    "difference": "The executables shipped inside Super Street Fighter 3 1.2 differ from this standalone build only in 32 ROM CRC32 fields (128 bytes) matching its game data; this standalone release retains the stock ROM definitions."
-  }
+  "timing_version": "0x20261230"
 }

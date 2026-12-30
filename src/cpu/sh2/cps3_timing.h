@@ -63,13 +63,18 @@
  *  and in cps3_board.h the length of a colour transfer (BvDur, BvHold) and the art upload's late busy bit (BvArtRise); its
  *  state is two words longer.
  *  States, replays and peers of 0x20261226 are refused by the existing checks.
+ * 0x20261230: silicon-parity update: strictly 1-in-flight write buffer (WB1), +3-cycle delayed CCR CP=1 purge when CE=1,
+ *  TAS.B cache bypass (SH7604 s8.5.3), deterministic scanline-wall palette DMA release (BV_MCLK_HOLD_PHI = 2659),
+ *  DL-2729 384/496-px CRTC timing, 1,024-entry Sprite-List DMA with /RDY Sprite-RAM stall, compressed cmd 3 art DMA
+ *  (+32%), SSU/GFX-window bus latencies (SSU 7/9, GFX window 5*words = 11 clk/long), SSU 0xFF00 and DL-2829 CCU readbacks,
+ *  and 0x05000C02 3-wire serial audio switch (TDA1306T mute and 50/15 us de-emphasis).
  */
 #ifndef CPS3_TIMING_H
 #define CPS3_TIMING_H
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
-#define CPS3_TIMING_VERSION 0x20261229u
+#define CPS3_TIMING_VERSION 0x20261230u
 struct Cps3Timing {
     UINT32 version;
     UINT32 tag[64][4];
@@ -87,19 +92,23 @@ struct Cps3Timing {
                             //      instruction fetch, bit 4 the instruction before this one was LDS.L @Rm+,PR
     UINT32 last_read_end;       // the CPU clock at which that read ended; 0 whenever bit 2 is clear
     UINT32 last_unc_fetch_lw;   // the longword the last bus instruction fetch read (ffffffff: none)
-    // 0x20261229 (T-1455): SH7604 1-deep write buffer (WB1), HM514260CJ7 1KB DRAM open row (H1),
-    // motherboard-domain fractional carries (B20 PAL read, SSRAM write, CBR uncached RAM read), crystal flag.
+    // 0x20261229 (T-1455) / 0x20261230 (T-1473): SH7604 1-in-flight write buffer (WB1), HM514260CJ7 1KB DRAM open row (H1),
+    // motherboard-domain fractional carries (B20 PAL read, SSRAM write, CBR uncached RAM read), crystal flag, H4 delayed purge.
     UINT32 wb_free_until;
     INT32  ram_open_row;
     UINT8  pal_rd_frac;         // B20 spaced CRAM read: +7/12 @ 24.576 MHz, +9/12 @ 25.000 MHz (~16.7 MCLK)
     UINT8  ssram_wr_frac;       // SSRAM write (30.35 MCLK): 17 + 9/24 @ 24.576 MHz, 17 + 16/24 @ 25.000 MHz
-    UINT8  ram_rd_frac;         // HM514260CJ7 CBR refresh duty (+1/10 clk/word on uncached CS1 reads)
+    UINT8  ram_rd_frac;         // HM514260CJ7 CBR refresh duty (+1/20 clk/word on uncached CS1 reads)
     UINT8  clock_24;            // 0 = 25.000 MHz authentic factory cabinet; 1 = 24.576 MHz repro/safety test
+    UINT8  purge_pending;       // H4 (T-1473): delayed CP=1 purge when CE=1 (sh7604.pdf s8.4.6)
+    UINT8  pad_h12c[3];
+    UINT32 purge_until;
 };
 enum { BT_CS_MASK = 0x03, BT_LAST_RD = 0x04, BT_LAST_IF = 0x08, BT_BUS_MASK = 0x0f, BT_LDSMPR = 0x10 };
 static Cps3Timing boardTiming;
 static bool boardExecuting = false;
 static bool boardException = false;
+static bool boardTasBypass = false;
 
 /* (12-17, lane E) where the clocks go: host-side diagnostic counters (Sh2SetBoardProfile), never emulated state; off
  * (NULL) they cost one test of a pointer a charge and change nothing. */
@@ -146,7 +155,13 @@ static void BoardDrain() {
     boardTiming.write_until = 0;
     boardTiming.wb_free_until = 0;
 }
+static void BoardPurge();
 static void BoardQuiesce() {
+    if (boardTiming.purge_pending && (INT32)(boardTiming.purge_until - sh2_GetTotalCycles()) <= 0) {
+        BoardPurge();
+        boardTiming.purge_pending = 0;
+        boardTiming.purge_until = 0;
+    }
     if (boardTiming.read_pending && (INT32)(boardTiming.read_ready_until-sh2_GetTotalCycles())<=0) {
         boardTiming.read_pending=0; boardTiming.read_ready_until=0;
     }
@@ -240,6 +255,8 @@ static INT32 BoardService(UINT32 a, int size, bool write, bool line) {
     if (p >= 0x04080000 && p < 0x040c0000) return 8 * words;
     if (p >= 0x04000000 && p < 0x04080000) return 10 * words;
     if (p >= 0x04100000 && p < 0x04200000) return 20 * words;
+    if (p >= 0x04200000 && p < 0x04400000) return (write ? 4 : 5) * words; // GFX window RD: 10.99 clk/long on PCB
+    if ((p >= 0x040e0000 && p < 0x040e0400) || (p >= 0x05050000 && p < 0x05050100)) return (write ? 7 : 9) * words;
     return 4 * words;
 }
 // Rule FR + B19/B36 (T-1455): Sprite RAM +3 penalty applies behind a store only (preserves sp_pass, cures B36).
@@ -284,7 +301,7 @@ static void BoardAccess(UINT32 a, int size, bool write, bool fetch = false) {
         return; // on-chip transfers do not drain the BSC write buffer
     }
     UINT8 ccr = (sh2->m[0x24] >> 8) & 0xff;
-    const bool cached = partition == 0 && (ccr & 1);
+    const bool cached = !boardTasBypass && partition == 0 && (ccr & 1);
     if (cached) {
         int way = BoardFind(a);
         if (way >= 0) {
@@ -307,11 +324,14 @@ static void BoardAccess(UINT32 a, int size, bool write, bool fetch = false) {
         }
     }
     if (write) {
-        // M1-2 (T-1455): SH7604 1-deep write buffer (WB1). CPU stalls only until the previous buffered
-        // store enters the external bus (wb_free_until); external bus serializes at write_until.
+        // M1-2 (T-1473, sh7604.pdf p. 227): strictly 1-in-flight SH7604 write buffer (WB1 v2).
+        // Only ONE external store may be in flight; the CPU hands the next store to the BSC latch
+        // in the final clock of the prior bus write (write_until - 1) while the external bus strictly
+        // serializes at wstart = max(now, write_until). Clearing previous_memory on stall avoids
+        // phantom IF/MA overlap while the CPU was already stalled waiting for the bus.
         if (boardTiming.write_pending) {
-            INT32 w = BoardWait(boardTiming.wb_free_until);
-            if (w) BP_ADD(BP_WDRAIN, bpWReg, w);
+            INT32 w = BoardWait(boardTiming.write_until - 1u);
+            if (w) { BP_ADD(BP_WDRAIN, bpWReg, w); boardTiming.previous_memory = 0; }
         }
         if (bpProf) bpWReg = BoardRegion(a);
         const UINT32 now = sh2_GetTotalCycles();
@@ -377,11 +397,11 @@ static void BoardAccess(UINT32 a, int size, bool write, bool fetch = false) {
             if (!fetch && had_store && boardTiming.ram_open_row >= 0 && boardTiming.ram_open_row != row)
                 fr += 1;
             boardTiming.ram_open_row = row;
-            // R2-1B CBR refresh duty (+0.10 clk/16-bit word on uncached CS1 reads only; DMISS/W_ALL already include it).
+            // R2-1B CBR refresh duty (+0.05 clk/16-bit word on uncached CS1 reads; DMISS/W_ALL already include it).
             if (!fetch) {
                 const UINT32 words = (UINT32)((size + 1) >> 1);
                 const UINT32 q = (UINT32)boardTiming.ram_rd_frac + words;
-                if (q >= 10u) { fr += (INT32)(q / 10u); boardTiming.ram_rd_frac = (UINT8)(q % 10u); }
+                if (q >= 20u) { fr += (INT32)(q / 20u); boardTiming.ram_rd_frac = (UINT8)(q % 20u); }
                 else boardTiming.ram_rd_frac = (UINT8)q;
             }
         } else {

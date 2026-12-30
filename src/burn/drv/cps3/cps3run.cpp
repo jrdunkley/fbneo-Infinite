@@ -318,6 +318,16 @@ static void cps3_decrypt_game(void)
 }
 
 
+// Unified CPS3 hardware model (CPU + video + sound): active by default for sfiii3nr1,
+// or for any CPS3 driver when INFINITE_CPS3_BOARD_ALL=1 (e.g. sfiii2n, sfiii3n, test ROMs).
+static INT32 Cps3BoardDriverWanted()
+{
+	if (nInfiniteCps3Timing != 1) return 0;
+	if (!strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1")) return 1;
+	const char *all = getenv("INFINITE_CPS3_BOARD_ALL");
+	return (all && all[0] == '1' && !all[1]) ? 1 : 0;
+}
+
 #include "cram_tracking.h"
 #include "cps3_board.h"
 
@@ -660,7 +670,14 @@ static void cps3_process_character_dma(UINT32 address)
 		
 		if (dat1==0x01000000) { if (bvOn) BvArt(); break; }	// end of list marker
 		
-		if (bvOn && (dat1 & 0x00e00000) != 0x00800000) { bv.artBytes += real_length; bvArtReqs++; }
+		if (bvOn && (dat1 & 0x00e00000) != 0x00800000) {
+			const UINT32 mode = dat1 & 0x00e00000;
+			bv.artBytes += real_length;
+			bv.artDurBytes += (mode == 0x00600000) ? ((real_length * 132u) / 100u) : real_length;
+			if (mode == 0x00600000) bvArtAlt += real_length;
+			else if (mode == 0x00000000) bvArtRaw += real_length;
+			bvArtReqs++;
+		}
 		if (bvOn && bvArtProg) { BvArtQueue(dat1 & 0x00e00000, real_source, real_destination, real_length); continue; }
 		const UINT32 bvS0 = bvChSrc, bvE0 = bvChEsc;
 		switch ( dat1 & 0x00e00000 ) {
@@ -736,9 +753,53 @@ static INT32 MemIndex()
 	return 0;
 }
 
+// DL-2829 CCU / bus readbacks observed on real 95682A-2 silicon (do not hang /RDY).
+static inline INT32 BvCcuReadLong(UINT32 a, UINT32 *out)
+{
+	switch (a) {
+	case 0x07ff0000: *out = 0x03000904u; return 1;
+	case 0x07ff0004: *out = 0xb6010038u; return 1;
+	case 0x07ff0008: *out = 0xe0000000u; return 1;
+	case 0x07ff000c: *out = 0x01050030u; return 1;
+	case 0x07ff0048: *out = 0x00000000u; return 1;
+	case 0x05150000: *out = 0xffffffffu; return 1;
+	default: return 0;
+	}
+}
+
+// Live M32' Rev01B PPU registers (0x040C0000..00FF): V-counter (+00), sync/blank pins (+0A),
+// DMA status (+0C) mirrored x8 across 00..7F, and ASCII "M32' Rev01B   \r\n" mirrored x4 across 80..BF.
+static inline INT32 BvPpuRegReadWord(UINT32 a, UINT16 *out)
+{
+	if (a < 0x040c0000 || a >= 0x040c0100) return 0;
+	if (a >= 0x040c0080 && a < 0x040c00c0) {
+		static const UINT16 kRev[8] = { 0x4D33, 0x3227, 0x2052, 0x6576, 0x3031, 0x4220, 0x2020, 0x0D0A };
+		*out = kRev[(a & 0x0e) >> 1];
+		return 1;
+	}
+	if (a < 0x040c0080) {
+		switch (a & 0x0e) {
+		case 0x00: *out = BvCrtcV(); return 1;
+		case 0x0a: *out = BvCrtcPins(); return 1;
+		case 0x0c: *out = BvStatus(); return 1;
+		default:   *out = 0; return 1;
+		}
+	}
+	*out = 0;
+	return 1;
+}
+
 UINT8 __fastcall cps3ReadByte(UINT32 addr)
 {
 	const UINT32 raw = addr;
+	if (bvOn && !BvAddrIsHighUnmapped(raw)) {
+		const UINT32 m = raw & 0xc7ffffff;
+		UINT16 ppu;
+		if (BvPpuRegReadWord(m & ~1u, &ppu)) return (m & 1u) ? (UINT8)(ppu & 0xffu) : (UINT8)(ppu >> 8);
+		if (m >= 0x05050000 && m < 0x05050080) return (m & 1) ? 0x00 : 0xff;
+		UINT32 ccu;
+		if (BvCcuReadLong(m & ~3u, &ccu)) return (UINT8)(ccu >> (24 - 8 * (m & 3u)));
+	}
 	if (bvOn) BvUnmappedRead(raw, 8);
 	return 0;
 }
@@ -749,22 +810,15 @@ UINT16 __fastcall cps3ReadWord(UINT32 addr)
 	if (bvOn && BvAddrIsHighUnmapped(raw)) { BvUnmappedRead(raw, 16); return 0; }
 	addr &= 0xc7ffffff;
 
-	// T-1455: Live M32' Rev01B PPU Registers (0x040C0000..00BF): live CRTC V-counter (+00), sync/blank pins (+0A),
-	// DMA status (+0C) mirrored x8 across 00..7F, and ASCII "M32' Rev01B   \r\n" mirrored x4 across 80..BF.
-	if (bvOn && addr >= 0x040c0000 && addr < 0x040c0100) {
-		if (addr >= 0x040c0080 && addr < 0x040c00c0) {
-			static const UINT16 kRev[8] = { 0x4D33, 0x3227, 0x2052, 0x6576, 0x3031, 0x4220, 0x2020, 0x0D0A };
-			return kRev[(addr & 0x0e) >> 1];
-		}
-		if (addr < 0x040c0080) {
-			switch (addr & 0x0e) {
-			case 0x00: return BvCrtcV();
-			case 0x0a: return BvCrtcPins();
-			case 0x0c: return BvStatus();
-			default:   return 0;
-			}
-		}
-		return 0;
+	if (bvOn) {
+		UINT16 ppu;
+		if (BvPpuRegReadWord(addr, &ppu)) return ppu;
+	}
+	// T-1473 (Coin-Op Page 22 04 REG READ): SSU text registers 0x05050000..007F read back 0xFF00 on real silicon.
+	if (bvOn && addr >= 0x05050000 && addr < 0x05050080) return 0xff00;
+	if (bvOn) {
+		UINT32 ccu;
+		if (BvCcuReadLong(addr & ~3u, &ccu)) return (addr & 2u) ? (UINT16)(ccu & 0xffffu) : (UINT16)(ccu >> 16);
 	}
 	
 	switch (addr) {
@@ -828,6 +882,15 @@ UINT32 __fastcall cps3ReadLong(UINT32 addr)
 	const UINT32 raw = addr;
 	if (bvOn && BvAddrIsHighUnmapped(raw)) { BvUnmappedRead(raw, 32); return 0; }
 	addr &= 0xc7ffffff;
+	if (bvOn) {
+		UINT16 hi, lo;
+		if (BvPpuRegReadWord(addr, &hi) && BvPpuRegReadWord(addr + 2, &lo)) return ((UINT32)hi << 16) | lo;
+	}
+	if (bvOn && addr >= 0x05050000 && addr < 0x05050080) return 0xff00ff00;
+	if (bvOn) {
+		UINT32 ccu;
+		if (BvCcuReadLong(addr, &ccu)) return ccu;
+	}
 		
 	switch (addr) {
 	case 0x04200000:
@@ -847,6 +910,12 @@ void __fastcall cps3WriteByte(UINT32 addr, UINT8 data)
 	
 	switch (addr) {
 	
+	// T-1473: 0x05000C02 3-wire serial audio switch (TDA1306T mute / de-emphasis)
+	case 0x05000c02:
+	case 0x05000c03:
+		if (bvOn) cps3SndWriteAudioSwitch(data);
+		break;
+
 	// cps3_ss_bank_base_w
 	case 0x05050020: ss_bank_base = ( ss_bank_base  & 0x00ffffff ) | (data << 24); break;
 	case 0x05050021: ss_bank_base = ( ss_bank_base  & 0xff00ffff ) | (data << 16); break;
@@ -903,17 +972,22 @@ void __fastcall cps3WriteWord(UINT32 addr, UINT16 data)
 		if (bvOn && bvTrN && BvTrOn()) BvTr("LIST %04X (latch %d)", data, ((data & 9) == 8 && (spritelist_dma_prev & 9) == 9));   // diagnostic
 		if ((spritelist_dma & 9) == 8 && (spritelist_dma_prev & 9) == 9) // 0->1
 		{
+			if (bvOn && BvSprBusy(BvNow())) break; // Coin-Op Test 37 START AGAIN: start while busy ignored
+			UINT32 spr_entries = 0;
 			for (int i = 0; i < 0x2000/4; i += 4)
 			{
 				memcpy(SprList + i, RamSpr + i, 4*sizeof(UINT32)); // copy main list record
 				UINT32 dat = RamSpr[i];
 				if (dat & 0x80000000)
 					break;
+				spr_entries++;
 				UINT32 offs =   (dat & 0x00007fff) << 2;
 				UINT32 length = (dat & 0x01ff0000) >> 16;
 				memcpy(SprList + offs, RamSpr + offs, length*4*sizeof(UINT32)); // copy sublist
+				spr_entries += length;
 			}
 			memcpy(RamVRegBuf, RamVReg, 0x40 * sizeof(UINT32));
+			if (bvOn) BvSprStart(spr_entries);
 			if (Cps3PresentLog && !Cps3PresentLatched++) Cps3PresentLatchLog();
 		}
 		break;
@@ -1001,6 +1075,11 @@ void __fastcall cps3WriteWord(UINT32 addr, UINT16 data)
 		// "0xaa 0x55 0xf0" set flash to normal read
 		break;
 	
+	// T-1473: 0x05000C02 3-wire serial audio switch (TDA1306T mute / de-emphasis)
+	case 0x05000c02:
+		if (bvOn) cps3SndWriteAudioSwitch(data);
+		break;
+
 	// cps3_ss_bank_base_w
 	case 0x05050020: ss_bank_base = ( ss_bank_base  & 0x0000ffff ) | (data << 16); break;
 	case 0x05050022: ss_bank_base = ( ss_bank_base  & 0xffff0000 ) | (data <<  0); break;
@@ -1353,7 +1432,7 @@ static void InfiniteCps3ConfigureIdle()
 	// one unexplained state witness (rp_1790697740374_8665, step 1280); focused
 	// replays pass, but this does not discharge that witness. Do not enable the
 	// cache-aware skip in the shipped research mode until its gate is closed.
-	if (nInfiniteCps3Timing == 1 && !strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1")) {
+	if (Cps3BoardDriverWanted()) {
 		Sh2SetInstructionHook(NULL);
 		return;
 	}
@@ -1435,9 +1514,8 @@ static void Cps3PatchRegion()
 
 static INT32 Cps3Reset()
 {
-	// Bound the new model to the measured game/board family. Other SH-2 games
-	// retain the existing core timing and state layout.
-	Sh2SetCps3Timing((nInfiniteCps3Timing == 1 && !strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1")) ? (bvClock24 ? 2 : 1) : 0);
+	// Bound the new model to sfiii3nr1 by default, or any CPS3 driver under INFINITE_CPS3_BOARD_ALL=1.
+	Sh2SetCps3Timing(Cps3BoardDriverWanted() ? (bvClock24 ? 2 : 1) : 0);
 	bvBusHung = 0;
 	InfiniteCps3IdleReset(&infiniteIdle);
 	CramCheck();
@@ -1525,20 +1603,47 @@ static void be_to_le(UINT8 * p, INT32 size)
 	}
 }
 
-// board mode: text RAM's even bytes are not the CPU's (T1, T2; the film's m_v: they read FF)
+// board mode: text RAM's even bytes are not the CPU's (T1, T2; the film's m_v: they read FF),
+// and Sprite RAM reads (0x04000000..0x0407FFFF) stall CPU on /RDY while Sprite List DMA runs (T-1473).
 static UINT8 __fastcall cps3SSReadByte(UINT32 addr)
 {
-	UINT32 o = (addr & 0xc7ffffff) - 0x05040000;
+	const UINT32 a = addr & 0xc7ffffff;
+	if (a < 0x05000000) {
+		BvSprStallCpu();
+		const UINT32 o = a & 0x7ffff;
+#ifdef LSB_FIRST
+		return ((UINT8 *)RamSpr)[o ^ 3];
+#else
+		return ((UINT8 *)RamSpr)[o];
+#endif
+	}
+	UINT32 o = a - 0x05040000;
 	return (o & 1) ? ((UINT8 *)RamSS)[(o & 0xffff) ^ 3] : 0xff;
 }
 static UINT16 __fastcall cps3SSReadWord(UINT32 addr)
 {
-	UINT32 o = ((addr & 0xc7ffffff) - 0x05040000) & 0xfffe;
+	const UINT32 a = addr & 0xc7ffffff;
+	if (a < 0x05000000) {
+		BvSprStallCpu();
+		const UINT32 o = a & 0x7fffe;
+#ifdef LSB_FIRST
+		return ((UINT16 *)RamSpr)[(o >> 1) ^ 1];
+#else
+		return ((UINT16 *)RamSpr)[o >> 1];
+#endif
+	}
+	UINT32 o = (a - 0x05040000) & 0xfffe;
 	return (UINT16)(0xff00 | (((UINT16 *)RamSS)[(o >> 1) ^ 1] & 0x00ff));
 }
 static UINT32 __fastcall cps3SSReadLong(UINT32 addr)
 {
-	UINT32 o = ((addr & 0xc7ffffff) - 0x05040000) & 0xfffc;
+	const UINT32 a = addr & 0xc7ffffff;
+	if (a < 0x05000000) {
+		BvSprStallCpu();
+		const UINT32 o = a & 0x7fffc;
+		return RamSpr[o >> 2];
+	}
+	UINT32 o = (a - 0x05040000) & 0xfffc;
 	return 0xff00ff00 | (RamSS[o >> 2] & 0x00ff00ff);
 }
 
@@ -1663,7 +1768,7 @@ INT32 cps3Init()
 		{ const char *e = getenv("INFINITE_CPS3_BUSY_PHASE"); bvPhase = (e && *e) ? (UINT32)strtoul(e, NULL, 10) : 0; }   // a proof's switch
 		{ const char *e = getenv("INFINITE_CPS3_ART_AT_ONCE"); bvArtProg = !(e && e[0] == '1' && !e[1]); }
 		{ const char *e = getenv("INFINITE_CPS3_ARTCHECK"); if (bvOn && bvArtProg && e && e[0] && !bvChkFile) bvChkFile = fopen(e, "w"); }
-		if (nInfiniteCps3Timing == 1 && !strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1")) BvProfInit();   // diagnostic only
+		if (Cps3BoardDriverWanted()) BvProfInit();   // diagnostic only
 		if (bvOn) PkInit();   // diagnostic only
 		{ const char *e = getenv("INFINITE_CPS3_LINE_LIMIT");
 		  if (!bvOn) { lnLimit = 0; lnLayCost = 0; }
@@ -1671,6 +1776,8 @@ INT32 cps3Init()
 		  else { lnLimit = LN_BOARD; lnLayCost = 1; }
 		  static INT32 said = 0; if (pkFile && !said) { said = 1; fprintf(pkFile, "# TILES: T frame tiles@picture line/layers band (lines of 152-160) cut (161 or more) gone (dots at 151, at 159-nlay) | lines=tiles/layers\n"); } }
 		if (bvOn) {
+			Sh2MapMemory((UINT8 *) RamSpr, 0x04000000, 0x0407ffff, MAP_WRITE | MAP_FETCH);
+			Sh2MapHandler(6, 0x04000000, 0x0407ffff, MAP_READ);
 			Sh2MapMemory((UINT8 *) RamSS, 0x05040000, 0x0504ffff, MAP_WRITE | MAP_FETCH);
 			Sh2MapHandler(6, 0x05040000, 0x0504ffff, MAP_READ);
 			Sh2SetReadByteHandler(6, cps3SSReadByte);
@@ -2508,10 +2615,17 @@ static void Cps3PresentRestore()
 	Cps3PresentSpans = 0;
 }
 
+static INT32 Cps3Is3sProgram()
+{
+	if (!RomGame_D) return 0;
+	const UINT32 *p = (const UINT32 *)RomGame_D;
+	return p[0x880 / 4] == 0x28026040u && p[0x884 / 4] == 0x88008d1bu;
+}
+
 static INT32 Cps3PresentationMode()
 {
-	if (strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1") != 0)
-		return (nInfiniteCps3ZeroFrame == 1) ? 1 : 0; // RAM sources are 3S-specific
+	if (strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1") != 0 || !Cps3Is3sProgram())
+		return (nInfiniteCps3ZeroFrame == 1) ? 1 : 0; // RAM predictor is sfiii3nr1-specific; test ROMs use clean board latch
 	static INT32 diagnostic = -2;
 	if (diagnostic == -2) {
 		const char *s = getenv("INFINITE_CPS3_PRESENT");

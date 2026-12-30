@@ -31,6 +31,15 @@ typedef struct {
 	UINT16 key;   // the voices that play: what a read of 040E0200 returns
 	UINT16 latch; // the word the CPU wrote there last: a voice starts on this word's 0 -> 1 edge (R3)
 
+	// T-1473: 0x05000C02 3-wire serial audio switch (bit 0 DATA, bit 1 CLK rise, bit 2 LATCH rise; default 0xE8)
+	// Bit 6=0 (0xA8): -53.6 dB mute; bit 4=1 (0xF8): TDA1306T 50/15 us de-emphasis IIR (fixed-point, x86==x64).
+	UINT8 sw_prev;
+	UINT8 sw_shift;
+	UINT8 sw_latch;
+	UINT8 sw_pad;
+	INT32 deemph_x[2];
+	INT32 deemph_y[2];
+
 	UINT8 * rombase;
 	
 	double gain[2];
@@ -151,10 +160,24 @@ static void SndRenderBoard(const INT8 *base, INT32 from, INT32 to)
 		v->frac = frac;
 	}
 	const INT32 ceil = SndGetCeiling();
+	const INT32 sw_mute = !(chip->sw_latch & 0x40u);
+	const INT32 sw_deemph = (chip->sw_latch & 0x10u) != 0;
 	for (INT32 j = from; j < to; j++) {
 		INT32 r = sndMixBuf[j][0], l = sndMixBuf[j][1];
 		if (r > ceil) r = ceil; else if (r < -ceil) r = -ceil;
 		if (l > ceil) l = ceil; else if (l < -ceil) l = -ceil;
+		if (sw_deemph) {
+			/* TDA1306T 50/15 us de-emphasis @ 37,286.93 Hz: b0=29362/65536, b1=-1644/65536, a1=37818/65536 */
+			const INT32 yr = (INT32)(((INT64)29362 * r - (INT64)1644 * chip->deemph_x[0] + (INT64)37818 * chip->deemph_y[0]) >> 16);
+			const INT32 yl = (INT32)(((INT64)29362 * l - (INT64)1644 * chip->deemph_x[1] + (INT64)37818 * chip->deemph_y[1]) >> 16);
+			chip->deemph_x[0] = r; chip->deemph_y[0] = yr; r = yr;
+			chip->deemph_x[1] = l; chip->deemph_y[1] = yl; l = yl;
+		}
+		if (sw_mute) {
+			/* -53.6 dB attenuation (137 / 65536 = -53.60 dB, Coin-Op Sec. 5 Test 06 A8H) */
+			r = (r * 137) >> 16;
+			l = (l * 137) >> 16;
+		}
 		sndNative[j+2][0] = (INT16)r;
 		sndNative[j+2][1] = (INT16)l;
 	}
@@ -279,12 +302,27 @@ void __fastcall cps3SndWriteLong(UINT32 addr, UINT32 data)
 	bprintf(PRINT_NORMAL, _T("SND Attempt to write long value %8x to location %8x\n"), data, addr);
 }
 
+void cps3SndWriteAudioSwitch(UINT16 data)
+{
+	if (!chip || !sndBoard) return;
+	SndCatchUp();
+	const UINT8 d = (UINT8)(data & 0xffu);
+	if ((d & 2u) && !(chip->sw_prev & 2u)) {
+		chip->sw_shift = (UINT8)((chip->sw_shift << 1) | (d & 1u));
+	}
+	if ((d & 4u) && !(chip->sw_prev & 4u)) {
+		chip->sw_latch = chip->sw_shift;
+	}
+	chip->sw_prev = d;
+}
+
 INT32 cps3SndInit(UINT8 * sndrom)
 {
 	chip = (cps3snd_chip *)BurnMalloc( sizeof(cps3snd_chip) );
 	if ( chip ) {
 		memset( chip, 0, sizeof(cps3snd_chip) );
 		chip->rombase = sndrom;
+		chip->sw_latch = 0xe8;
 		
         memset(&cps3Audio, 0, sizeof(cps3Audio));
         cps3Audio.version = CPS3_AUDIO_VERSION;
@@ -315,6 +353,11 @@ void cps3SndReset()
     if (sndBoard && chip) {
         memset(chip->voice, 0, sizeof(chip->voice));
         chip->key = chip->latch = 0;
+        chip->sw_prev = 0;
+        chip->sw_shift = 0;
+        chip->sw_latch = 0xe8;
+        chip->deemph_x[0] = chip->deemph_x[1] = 0;
+        chip->deemph_y[0] = chip->deemph_y[1] = 0;
         sndLastRead = 0xffff;
     }
 }
@@ -392,7 +435,14 @@ INT32 cps3SndScan(INT32 nAction)
 		SCAN_VAR( cps3Audio );
 		// board mode: the written key word is state of its own (R3). Elsewhere it equals the key word at every moment, and the
 		// other games' states keep their 1.1 layout.
-		if (sndBoard) SCAN_VAR( chip->latch );
+		if (sndBoard) {
+			SCAN_VAR( chip->latch );
+			SCAN_VAR( chip->sw_prev );
+			SCAN_VAR( chip->sw_shift );
+			SCAN_VAR( chip->sw_latch );
+			SCAN_VAR( chip->deemph_x );
+			SCAN_VAR( chip->deemph_y );
+		}
 		if (nAction & ACB_WRITE) {
 			if (!sndBoard) chip->latch = chip->key;
 			sndOpen = sndDone = 0;          // no partial frame crosses a load

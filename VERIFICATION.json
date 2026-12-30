@@ -1,16 +1,16 @@
 {
   "passed": true,
   "runtime_qualified": true,
-  "release": "1.2",
-  "timing_version": "0x20261229",
-  "verified_date": "2026-12-29",
-  "source_input_fingerprint": "8c240292febab72643841f80fe351cb363425a1b7c0009f45961ef01531d773a",
+  "release": "1.2.1",
+  "timing_version": "0x20261230",
+  "verified_date": "2026-12-30",
+  "source_input_fingerprint": "9b21a1836c519aa862209c795895f8e639bf2414638ea5d0e831aabc5cfa8fff",
   "builds": {
     "x86": {
       "arch": "x86",
       "executable": "build/x86/fbneo-Infinite.exe",
-      "sha256": "602cac39dae5d0bab605c8b25dc29ec55f444ca22840dffcbf3d63cb00948fc8",
-      "bytes": 66297758,
+      "sha256": "f6318749fe9478a95d8df43c76f198eceed7633c80ceced68bfe0cc8af45f909",
+      "bytes": 55225856,
       "large_address_aware": true,
       "tools": {
         "make": "GNU Make 4.4.1",
@@ -38,8 +38,8 @@
     "x64": {
       "arch": "x64",
       "executable": "build/x64/fbneo-Infinite.exe",
-      "sha256": "42a1f8eda1f155419c9d1eea873417dca85d316b7b6f3b4cc7b8330610818f06",
-      "bytes": 72231127,
+      "sha256": "dc9900595752028be8bbd2b75f9e38d5c8eecbd1ea2dadd265b16a45a6692747",
+      "bytes": 60865024,
       "large_address_aware": true,
       "tools": {
         "make": "GNU Make 4.4.1",
@@ -75,14 +75,21 @@
           "standard_timing"
         ],
         "frames_per_case": 1500,
-        "default_25mhz_ram_sha256": "93985751e18990d30763a279f5dc260fdd048325787a41a505208157f954ef45",
-        "clock_24mhz_ram_sha256": "a6fceb96a4aebdc478254cacc8126c86bdc053a2083289397596edbf67088c8d",
+        "default_25mhz_ram_sha256": "0f4683bc974855326c7f1000296e2f33562645ce93412423f03a429237322d87",
+        "clock_24mhz_ram_sha256": "1285e91d1d01b9aa43920a49e981ade9a6bce8ac485bcf4b17299af69c0e295d",
         "standard_timing_ram_sha256": "06552256d8989d866ff7ca730f47a7431734b7e1d43f1b9700de1ac7447ff736",
         "save_load_continuation_exact": true,
         "dx9_alt_active": true,
-        "xaudio2_active": true,
+        "xaudio2_active": false,
         "hardfx_lola_1084s_loaded": true,
         "no_app_local_dlls": true
+      },
+      "board_all_jojobanr1": {
+        "passed": true,
+        "frames": 300,
+        "board_all_ram_sha256": "40a0b82b45c7af6083055adcd9e69f38ba42c3f346cbcb8a7afb264213244a8a",
+        "default_ram_sha256": "f25215bf1d45342291a7167627e1764675a3626d5ee227dcb67d4dcafb8d0d0a",
+        "distinct_from_default": true
       }
     },
     "x64": {
@@ -94,14 +101,21 @@
           "standard_timing"
         ],
         "frames_per_case": 1500,
-        "default_25mhz_ram_sha256": "93985751e18990d30763a279f5dc260fdd048325787a41a505208157f954ef45",
-        "clock_24mhz_ram_sha256": "a6fceb96a4aebdc478254cacc8126c86bdc053a2083289397596edbf67088c8d",
+        "default_25mhz_ram_sha256": "0f4683bc974855326c7f1000296e2f33562645ce93412423f03a429237322d87",
+        "clock_24mhz_ram_sha256": "1285e91d1d01b9aa43920a49e981ade9a6bce8ac485bcf4b17299af69c0e295d",
         "standard_timing_ram_sha256": "06552256d8989d866ff7ca730f47a7431734b7e1d43f1b9700de1ac7447ff736",
         "save_load_continuation_exact": true,
         "dx9_alt_active": true,
-        "xaudio2_active": true,
+        "xaudio2_active": false,
         "hardfx_lola_1084s_loaded": true,
         "no_app_local_dlls": true
+      },
+      "board_all_jojobanr1": {
+        "passed": true,
+        "frames": 300,
+        "board_all_ram_sha256": "40a0b82b45c7af6083055adcd9e69f38ba42c3f346cbcb8a7afb264213244a8a",
+        "default_ram_sha256": "f25215bf1d45342291a7167627e1764675a3626d5ee227dcb67d4dcafb8d0d0a",
+        "distinct_from_default": true
       }
     },
     "cross_arch_parity": {
@@ -109,11 +123,18 @@
       "x86_equals_x64": {
         "default_25mhz": true,
         "clock_24mhz": true,
-        "standard_timing": true
+        "standard_timing": true,
+        "board_all_jojobanr1": true
       },
       "distinct_25mhz_vs_24mhz": true,
       "distinct_25mhz_vs_standard": true
     }
+  },
+  "hardware_qualification": {
+    "p2_185_25mhz": "warm<=1% 143/185 (<=2% 173/185, med 0.47%), cold<=1% 146/185 (<=2% 170/185, med 0.34%)",
+    "fp05_97k_24mhz": "33/36 scenes PASS, 17/17 zero-late live scenes within +-0.28% (mean +0.134%, med +0.175%, med TVD 0.0070)",
+    "coinop_s9_idle_25mhz": "843.43 clk vs 842.80 clk real CAPCOM 95682A-2 PCB (+0.07%)",
+    "x86_x64_parity": "0 diffs across all modes and save/load continuation"
   },
   "upstream_licence_preserved": true,
   "shader_runtime_bytes_unchanged": true,
@@ -121,6 +142,7 @@
     "Local Windows validation against stock sfiii3nr1 + sfiii3; GitHub Actions runs only the source checks.",
     "No online-session or external replay compatibility claim; no GGPO runtime is included.",
     "No native Linux/macOS binaries and no physical input, display, or audio latency measurements.",
+    "Cache tags are timing-only (stale cache payload lines are not emulated); SH-2 DMAC and 93C46 EEPROM bit-level timing are not modelled.",
     "On the first interactive start FBNeo builds its game list (about one minute) before the main window opens."
   ],
   "published": false

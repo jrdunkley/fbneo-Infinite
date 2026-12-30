@@ -63,14 +63,14 @@
 
 #define BV_CPT 8u                         /* CPU clocks a FRT tick */
 #define BV_MCLK_FRAME    720720u          /* 264 lines * 2,730 MCLK/line (42.954545 MHz / 59.599491 Hz) */
-#define BV_MCLK_LINE     2730u            /* 455 px * 6 MCLK/px */
+#define BV_MCLK_LINE     2730u            /* 455 * 6 MCLK CRTC base counts = 546 px * 5 MCLK (384px) / 682.5 px * 4 MCLK (496px) */
 #define BV_MCLK_ACTIVE   2460u            /* 82 colours * 30 MCLK/col active window */
-#define BV_MCLK_HSYNC    270u             /* 45 px HSync pause per scanline (2460 + 270 = 2730) */
-#define BV_MCLK_COL      30u              /* 5 px active Colour DMA cadence */
-#define BV_MCLK_HOLD_PHI 2450u            /* B11 264-scanline release phase (175.2t mod 195.24t) */
+#define BV_MCLK_HSYNC    270u             /* 270 MCLK HSync Colour-DMA pause per scanline (2460 + 270 = 2730) */
+#define BV_MCLK_COL      30u              /* 30 MCLK active Colour DMA cadence */
+#define BV_MCLK_HOLD_PHI 2659u            /* B11 264-scanline release wall relative to IRQ12 (inside 384-px HSync [2478..2730)) */
 #define BV_FRAME_CYCLES_25 419467         /* Authentic factory 25.000 MHz (6.250 MHz x 4 = 52,433.375 FRT ticks) */
 #define BV_FRAME_CYCLES_24 412353         /* Conservative repro 24.576 MHz (6.144 MHz x 4 = 51,544.125 FRT ticks) */
-#define BV_VERSION 0x20261229u
+#define BV_VERSION 0x20261230u
 
 static INT32 bvClock24 = 0;               /* 0 = 25.000 MHz factory default; 1 = 24.576 MHz (INFINITE_CPS3_CLOCK=24) */
 static INT32 bvFrameCycles = BV_FRAME_CYCLES_25;
@@ -85,6 +85,8 @@ struct Cps3BoardVideo {
 	UINT32 due, pend;                            /* the next end, if any */
 	UINT32 hold;                                 /* clocks from the colour start to its first colour's turn (BvHold) */
 	UINT32 startU;                               /* MCLK phase [0..2729] into 30-MCLK/270-MCLK line window at (t0 + hold) */
+	UINT32 sprOn, sprEnd;                        /* Sprite List DMA (040C0082): BUSY_SPR bit 0, 1,024-entry cap, no IRQ10 */
+	UINT32 artDurBytes;                          /* mode-weighted art duration bytes (cmd 3 packed-8 +32%) */
 };
 static Cps3BoardVideo bv;
 static INT32 bvOn = 0;
@@ -297,9 +299,15 @@ static inline UINT16 BvCrtcPins()
 	const UINT32 mclk = BvFrameMclkNow();
 	const UINT32 line = mclk / BV_MCLK_LINE;           /* 0..39 = VBlank (VBL=40); 40..263 = Active (224 lines) */
 	if (line < 40u) return 0x0013u;                    /* VBlank: /VBLANK bits 3:2 low -> exact silicon 0x0013 */
-	const UINT32 px   = (mclk % BV_MCLK_LINE) / 6u;    /* 0..454 px: 0..23 HBP, 24..407 Active (384px), 408..422 HFP, 423..454 HSync */
-	const UINT16 hsync_n = (px >= 423u) ? 0u : 0x02u;
-	const UINT16 hbl_n   = (px >= 24u && px < 408u) ? 0x01u : 0u;
+	/* T-1473 (Coin-Op 95682A-2 PCB pp. 11-12 + sfiii3nr1 screen_window_tbl):
+	 *  384-px (8.590909 MHz = MCLK/5, 546 px):   HBP 345, Active 1920 [345..2265) 70.33%, HFP 213, HSync 252 [2478..2730)
+	 *  496-px (10.738636 MHz = MCLK/4, 682.5 px): HBP 293, Active 1984 [293..2277) 72.67%, HFP 243, HSync 210 [2520..2730) */
+	const UINT32 lclk = mclk % BV_MCLK_LINE;
+	const UINT32 act0 = (cps3_gfx_width == 496) ? 293u  : 345u;
+	const UINT32 act1 = (cps3_gfx_width == 496) ? 2277u : 2265u;
+	const UINT32 hsy0 = (cps3_gfx_width == 496) ? 2520u : 2478u;
+	const UINT16 hsync_n = (lclk >= hsy0) ? 0u : 0x02u;
+	const UINT16 hbl_n   = (lclk >= act0 && lclk < act1) ? 0x01u : 0u;
 	return (UINT16)(0x1Cu | hsync_n | hbl_n);
 }
 
@@ -415,7 +423,7 @@ static void PkPicture(UINT32 zoom)
 
 static INT32 BvWanted()
 {
-	if (!(nInfiniteCps3Timing == 1 && !strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1"))) return 0;
+	if (!Cps3BoardDriverWanted()) return 0;
 	const char *e = getenv("INFINITE_CPS3_BOARD_VIDEO");
 	return !(e && e[0] == '0' && !e[1]);
 }
@@ -565,16 +573,15 @@ static inline UINT32 BvDurFromU(UINT32 startU, UINT32 n)
 }
 static inline UINT32 BvHold(UINT32 t0, UINT32 *outStartU)
 {
+	/* T-1473: Deterministic 2,730-MCLK scanline-wall alignment (PRNG coin-flip removed).
+	 * Aligns Colour DMA release to BV_MCLK_HOLD_PHI inside HSync, reproducing both fp05 p_dur
+	 * and Coin-Op Section 2 1-scanline SPREAD (128-192 phi/8t) purely from scanline phase. */
+	(void)t0;
 	const UINT32 fm = BvFrameMclkNow();
-	const UINT32 ph = fm % BV_MCLK_LINE;
-	const UINT32 wait_mclk = (ph < BV_MCLK_HOLD_PHI) ? (BV_MCLK_HOLD_PHI - ph) : (BV_MCLK_LINE - ph + BV_MCLK_HOLD_PHI);
-	const UINT32 thresh = (fm < BV_MCLK_LINE) ? 0x75000000u : 0x40000000u;
-	if (((t0 + bvPhase) * 2654435761u) < thresh) {
-		*outStartU = 0u;
-		return BvMclkToCpu(wait_mclk);
-	}
-	*outStartU = BvLineU(fm);
-	return 0u;
+	const UINT32 ph = (UINT32)(((UINT64)fm + BvCpuToMclk(bvPhase)) % (UINT64)BV_MCLK_LINE);
+	const UINT32 wait_mclk = (ph <= BV_MCLK_HOLD_PHI) ? (BV_MCLK_HOLD_PHI - ph) : (BV_MCLK_LINE - ph + BV_MCLK_HOLD_PHI);
+	*outStartU = 0u;
+	return BvMclkToCpu(wait_mclk);
 }
 static inline UINT32 BvEnd() { return bv.t0 + bv.hold + BvDurFromU(bv.startU, bv.stop); }
 static inline UINT32 BvLanded(UINT32 now)
@@ -602,6 +609,34 @@ static inline UINT32 BvFade(UINT32 c, UINT32 f)
 }
 static inline UINT32 BvLength() { return (paldma_length & 0xffff) | (bv.lenHi << 16); }
 static inline INT32 BvArtBusy(UINT32 now) { return bv.artOn && !BvReached(now, bv.artEnd); }
+/* T-1473 (Coin-Op Sec. 2 Tests 33-45): Sprite List DMA (0x040C0082 9->8), 1,024-entry cap @ 34.5 MCLK/entry
+ * (20.08 clk/entry @ 25 MHz -> 2,604 phi/8t max), BUSY_SPR bit 0, no IRQ10, CPU Sprite-RAM read /RDY stall. */
+static inline INT32 BvSprBusy(UINT32 now)
+{
+	if (!bv.sprOn) return 0;
+	if (BvReached(now, bv.sprEnd)) { bv.sprOn = 0; return 0; }
+	return 1;
+}
+static inline void BvSprStart(UINT32 entries)
+{
+	const UINT32 now = BvNow();
+	if (BvSprBusy(now)) return;
+	if (entries == 0u) return;
+	if (entries > 1024u) entries = 1024u;
+	/* Coin-Op Sec. 2 Tests 33-37: (651 - 9) phi/32t / 1024 = 20.06 clk/entry = 34.5 MCLK/entry, zero fixed wait. */
+	const UINT64 mclk = ((UINT64)entries * 69ULL + 1ULL) / 2ULL;
+	bv.sprEnd = now + BvMclkToCpu(mclk);
+	bv.sprOn = 1;
+}
+static inline void BvSprStallCpu()
+{
+	if (!bv.sprOn) return;
+	const UINT32 now = BvNow();
+	if (BvReached(now, bv.sprEnd)) { bv.sprOn = 0; return; }
+	const INT32 rem = (INT32)(bv.sprEnd - now);
+	if (rem > 0) Sh2BurnCycles(rem);
+	bv.sprOn = 0;
+}
 /* the picture path's question (pure: it never moves a transfer on) */
 static inline INT32 BvBusyPure() { return bv.on || BvArtBusy(BvNow()); }
 
@@ -681,6 +716,7 @@ static void BvAdvance(UINT32 now)
 static void BvTick()
 {
 	UINT32 now = BvNow();
+	BvSprBusy(now);
 	BvAdvance(now);
 	if (bvArtProg) BvArtLand(now);                   /* the art data landed by now: all of it at the list's end (E29) */
 	if (bv.artOn && BvReached(now, bv.artEnd)) {
@@ -695,7 +731,7 @@ static UINT16 BvStatus()
 	UINT32 now = BvNow();
 	BvAdvance(now);
 	if (bvArtProg) BvArtLand(now);                   /* a status read sees the art data landed by now (E29) */
-	UINT16 v = (UINT16)((bv.on ? 2 : 0) | (BvArtBusy(now) ? 4 : 0));
+	UINT16 v = (UINT16)((BvSprBusy(now) ? 1 : 0) | (bv.on ? 2 : 0) | (BvArtBusy(now) ? 4 : 0));
 	if ((v & 2) && now - bv.t0 < BvRise(bv.t0, 0)) v &= ~2;        /* the bits rise late (L8) */
 	if ((v & 4) && now - bv.artT0 < bv.artRise) v &= ~4;
 	if (bvErOn) BvEarlyRead(now, v);                 /* diagnostic (the board log's EARLY STATUS), with what the code got */
@@ -799,7 +835,7 @@ static void BvArt()
 	UINT32 start = now;
 	if (BvArtBusy(now)) { BvLogLine(BVK_ART_ON_ART, "%u bytes", bv.artBytes); start = bv.artEnd; }
 	if (start == now) { bv.artT0 = now; bv.artRise = BvArtRise(now); }   /* onto a running one the bit stands already */
-	bv.artEnd = start + BvArtDur(bv.artBytes);
+	bv.artEnd = start + BvArtDur(bv.artDurBytes ? bv.artDurBytes : bv.artBytes);
 	bv.artOn = 1;
 	bvEarlyClk[1] = 35;
 	BvEarlyStart(1, now);
@@ -811,6 +847,7 @@ static void BvArt()
 		        (start - now) / BV_CPT);
 	bvArtReqs = bvArtSrc = bvArtEsc = bvArtAlt = bvArtRaw = 0;
 	bv.artBytes = 0;
+	bv.artDurBytes = 0;
 	BvSchedule();
 	Sh2StopRun();
 }

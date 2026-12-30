@@ -258,7 +258,7 @@ static void Sh2SkipBoundary()
 		// fields must repeat, and neither external writes nor multiply may be
 		// pending. The existing RAM/IRQ/timer/ROM-identity proof still applies.
 		if (boardTiming.version && (boardTiming.write_pending || boardTiming.read_pending || boardTiming.multiply_pending ||
-			(boardTiming.reserved[0] & BT_LAST_RD) ||
+			boardTiming.purge_pending || (boardTiming.reserved[0] & BT_LAST_RD) ||
 			memcmp(&boardTiming,&skipBoardKey,sizeof boardTiming))) ok=0;
 
 		// A byte's value at the previous arrival is the old value of its first logged write.
@@ -2576,7 +2576,8 @@ SH2_INLINE void TAS(UINT32 n)
 {
 	UINT32 temp;
 	sh2->ea = sh2->r[n];
-	/* Bus Lock enable */
+	/* Bus Lock enable; sh7604.pdf s8.5.3: TAS always bypasses the on-chip cache */
+	boardTasBypass = true;
 	temp = RB( sh2->ea );
 	if (temp == 0)
 		sh2->sr |= T;
@@ -2585,6 +2586,7 @@ SH2_INLINE void TAS(UINT32 n)
 	temp |= 0x80;
 	/* Bus Lock disable */
 	WB( sh2->ea, temp );
+	boardTasBypass = false;
 	sh2->sh2_icount -= 3;
 	sh2->sh2_total_cycles += 3;
 }
@@ -3422,10 +3424,17 @@ static void sh2_internal_w(UINT32 offset, UINT32 data, UINT32 mem_mask)
 		if (boardTiming.version) {
 			if (sh2->m[0x24] & 0x1000) {
 				const UINT32 ccr = (sh2->m[0x24] >> 8) & 0xffu;
-				// H4 (sh7604.pdf Fig. 8.12): CP=1 while CE=1 or executed from cached space (PC>>29==0) is ignored on silicon.
+				// H4 (T-1473, sh7604.pdf s8.4.6): CP=1 ALWAYS purges on silicon; when CE=1 is set concurrently
+				// (CCR=0x11), purge completes after the 3-cycle CCR write latency (P2CPUS 185/185 + P2VALUE_data_purge).
 				if ((ccr & 0x01u) || ((sh2->ppc >> 29) == 0u)) {
 					if (bpWrite) bpWrite(0xfffffe92u, -2);
+				}
+				if (ccr & 0x01u) {
+					boardTiming.purge_pending = 1;
+					boardTiming.purge_until = sh2_GetTotalCycles() + 3u;
 				} else {
+					boardTiming.purge_pending = 0;
+					boardTiming.purge_until = 0;
 					BoardPurge();
 				}
 			}

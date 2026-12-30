@@ -1,48 +1,49 @@
-# fbneo-Infinite 1.2
+# fbneo-Infinite 1.2.1
 
-Standalone Windows release of the unified hardware-accurate CPS3 emulator from Super Street Fighter 3 1.2, built from the same emulator source tree (`timing 0x20261229`). The emulator shipped inside Super Street Fighter 3 1.2 differs only in 32 ROM CRC32 fields (128 bytes) matching its game data; this standalone release retains stock ROM definitions so it loads unmodified original ROM sets (`sfiii3nr1.zip` + `sfiii3.zip`).
+Standalone Windows silicon-parity update to fbneo-Infinite (`timing 0x20261230`), retaining stock ROM definitions (`sfiii3nr1.zip` + `sfiii3.zip`, plus optional multi-driver / test-ROM board mode via `INFINITE_CPS3_BOARD_ALL=1`).
 
-## What's new since 1.07b
+## What's new since 1.2 (`0x20261229`)
 
-### Unified CPS3 Hardware Model (`0x20261229`)
-- **Dual-clock board CPU & bus timing (`cps3_timing.h`):** Authentic factory **25.000 MHz** crystal default (`419,467` clocks/frame), with `INFINITE_CPS3_CLOCK=24` for **24.576 MHz** (`412,353` clocks/frame) and `INFINITE_CPS3_TIMING=0` for standard timing. Adds SH7604 1-deep write buffer (`WB1`), HM514260CJ7 1 KB DRAM open-page timing (`H1`), WCR `AA57` bus idle cycles, speculative taken-branch fetches, `JMP @Rm` / `LDS.L @Rm+,PR` interlocks, 32-bit uncached flash fetches, first-read memory latencies, and motherboard-domain fractional carries—verified 100% against film from both Standard (`24.576 MHz`) and Custom (`25.000 MHz`) boards.
-- **CPS3 video hardware rules (`cps3_board.h`, `cps3run.cpp`):** Scanline-paced Colour DMA with wired-OR bus collision and run-on law, progressive art upload landing and measured busy-bit rise latency, live M32 Rev01B CRTC beam readback, silicon-matched 6-bit colour blend and fade register polarity (`A8` low byte red / high byte green), per-scanline sprite tile budget (`159 - nlay`), C9 tilemap line-zoom, C14 SS text tile-0 rendering, and unmapped external bus-read detection.
-- **CPS3 sound hardware rules (`cps3snd.cpp`):** CPU-time sample stepping (one-shot voice end clear, `0 -> 1` write-edge re-keying, 24-bit address wrap and end compare, linear interpolation, loop overshoot preservation) and board-internal symmetric `-3.02 dBFS` (`23,170`) mixing ceiling (`INFINITE_CPS3_SND_CEILING`).
+### SH7604 CPU & Bus Silicon Parity (`cps3_timing.h`, `sh2.cpp`)
+- **Strict 1-in-flight write buffer (`WB1`):** Fixes `1.2`'s accidental 2-in-flight write queue (`wb_free_until`) to match real SH7604 1-deep external write serialization with 1-clock BSC handoff. Restores 25 MHz idle-pass cadence from `-2.13%` (`824.85` clk) to `+0.07%` (`843.43` vs `842.80` clk on a physical `CAPCOM 95682A-2` PCB) and restores December `fp05` 17-scene live gameplay accuracy from `-0.484%` to `+0.134%` (17/17 within `+-0.28%`, median TVD `0.0070`).
+- **Delayed `CCR CP=1` purge when `CE=1` (`H4`):** Models real SH7604 silicon's `+3`-cycle delayed cache purge when `CP=1` is written with `CE=1` (`CCR = 0x11`). Restores `+85` cache-cold tests on the October `CPU_P2` 185-loop suite (`143/185` warm and `146/185` cold within `1%`; `fetch_4096_m9` `-0.03%`).
+- **`TAS.B` cache bypass:** Enforces SH7604 manual s8.5.3 cache bypass on `TAS.B @Rn` even through cached `0xxxxxxx` addresses.
+- **Measured peripheral latencies & CBR refresh carry:** Calibrates uncached Work-RAM CBR refresh carry (`+1/20` clk/word), `SSU REG` latency (`7` wr / `9` rd), and `GFX WIN RD` (`5 * words` = `11` clk/long vs `10.99` clk/long on PCB).
 
-### Renderer, Audio, Stability & Integrator Updates
-- **Direct3D 9Ex reliability & latency (`vid_directx9.cpp`, `rc_chain.h`, `lola_chain.h`, `app.rc`):**
-  - Exclusive fullscreen with VSync off now presents immediately (`D3DPRESENT_INTERVAL_IMMEDIATE`); **Enable VSync** now applies to both fullscreen and windowed modes.
-  - Caps GPU frame queue via `SetMaximumFrameLatency(1)` on creation and across resets.
-  - Replaces deprecated `TestCooperativeLevel` with `Direct3D9Ex::CheckDeviceState` for clean `DEVICELOST`, `DEVICEHUNG`, `MODE_CHANGED`, and `DEVICEREMOVED` recovery.
-  - Caches HardFX shader state blocks and clears history cleanly across resets.
-- **Audio stall handling (`aud_dsound3.cpp`):** Single-frame underrun conceals with previous audio; multi-frame stalls refill silence so freezes never loop a 60 Hz buzz.
-- **Large Address Aware (`LAA`) on x86 (`makefile.mingw`):** 32-bit binary links with `-Wl,--large-address-aware`.
-- **Netplay-integrator hooks (`infinite_quark.cpp`, `run.cpp`, `infinite_page_snapshots.h`):**
-  - Peer clock balance (`INFINITE_RIFT_BALANCE`, on by default; `INFINITE_RIFT_BALANCE=0` to disable) with 4-second warmup and outlier filtering.
-  - RunAhead page-store snapshot support for `sfiii3nr1` settled-image sessions.
-  - Peer disconnect/stall watchdog posting clean `WM_CLOSE`.
-  - Optional strictly validated relative `INFINITE_ENTRY_STATE` (`modes\*.fs` or `savestates\*.fs`) for shared-folder multi-mode integrators.
+### CPS3 Video, Bus & Audio Hardware (`cps3_board.h`, `cps3run.cpp`, `cps3snd.cpp`)
+- **Deterministic scanline-wall Colour DMA (`BV_MCLK_HOLD_PHI = 2659`):** Replaces `1.2`'s hash coin-flip release phase with a deterministic 2,730-MCLK scanline-wall release inside 384-px HSync `[2478..2730)`, matching 6/6 waited `p_dur` transfer sizes within `+-1..2` FRT ticks and passing `33/36` tour scenes on December `fp05`.
+- **True `DL-2729` pixel clocks (`BvCrtcPins`):** Models exact 384-px (`546 px x 5 MCLK`, `8.590909 MHz`) and 496-px (`682.5 px x 4 MCLK`, `10.738636 MHz`) HBP/Active/HFP/HSync windows.
+- **1,024-entry Sprite-List DMA (`0x040C0082`):** Models `9 -> 8` latch duration (`34.5 MCLK/entry`), hard `1,024`-entry cap, empty terminator-only list (`0` clk), `BUSY_SPR` bit 0, no IRQ10, re-trigger ignore while busy, and `/RDY` CPU Sprite-RAM read stalls.
+- **Compressed `cmd 3` Character DMA weighting:** Applies `+32%` packed-8 transfer duration weighting (`artDurBytes`).
+- **Bus & ASIC readbacks:** Handles 8/16/32-bit reads of `M32' Rev01B` PPU registers (`0x040C0000..00BF`), `SSU` text registers (`0x05050000..007F` -> `0xFF00`), and non-hanging `DL-2829` CCU readbacks (`07FF0000..48`, `05150000 = FFFFFFFF`).
+- **3-wire serial audio switch (`0x05000C02`):** Models `SDATA`/`SCLK`/`LATCH` shift register (`default 0xE8`) driving `TDA1306T` `-53.6 dB` mute (`bit 6 = 0`) and fixed-point `50/15 us` de-emphasis IIR (`bit 4 = 1`).
+- **Multi-driver & test-ROM support:** `INFINITE_CPS3_BOARD_ALL=1` activates the unified `0x20261230` CPS3 hardware model on any CPS3 driver (`sfiii2n`, `sfiii3n`, `sfiii3`, `redearth`, `jojo`, `jojoba`, or standalone test ROMs). Loading a non-3rd-Strike ROM in `sfiii3nr1` automatically falls back to clean board-latched presentation (disabling 3rd-Strike-specific RAM predictors).
 
 ## Downloads
 
-- `fbneo-Infinite-1.2-windows-x64.zip` and `fbneo-Infinite-1.2-windows-x86.zip`: standalone emulator, HardFX shaders, documentation, and licences.
-- `fbneo-Infinite-1.2-source.zip`: matching complete source tree (also in this repository).
+- `fbneo-Infinite-1.2.1-windows-x64.zip` and `fbneo-Infinite-1.2.1-windows-x86.zip`: standalone emulator, HardFX shaders, documentation, and licences.
+- `fbneo-Infinite-1.2.1-source.zip`: matching complete source tree (also in this repository).
 - `SHA256SUMS.txt`: SHA-256 checksums for all three archives.
 
 No ROMs, BIOS images, game modifications, saved states, GGPO libraries, or Infinite client files are included.
 
 ## Save-State Compatibility Notice
 
-Save states from fbneo-Infinite `1.07b`, upstream FBNeo, or Fightcade will not load under 1.2's board model (`0x20261229`). Save states created in fbneo-Infinite 1.2 load identically across x86 and x64.
+Save states from fbneo-Infinite `1.2`, `1.07b`, upstream FBNeo, or Fightcade will not load under `1.2.1`'s board model (`0x20261230`). Save states created in fbneo-Infinite `1.2.1` load identically across x86 and x64.
 
 ## Verified
 
-Tested locally on Windows (x86 and x64) against stock `sfiii3nr1` + `sfiii3`:
+Tested locally on Windows (x86 and x64) against four physical CPS3 hardware datasets and stock `sfiii3nr1` + `sfiii3` + `jojobanr1`:
 
-- Cold boot under default `25.000 MHz` board timing (`0x20261229`), `INFINITE_CPS3_CLOCK=24` (`24.576 MHz`), and `INFINITE_CPS3_TIMING=0` (standard timing fallback).
-- Save-state save/reload continuation exactness (512 KB main RAM byte-for-byte equal to uninterrupted run).
-- Bit-exact x86 == x64 parity across all timing modes and save-state continuation.
-- PE verification: Large Address Aware (`LAA=True`) on x86 and x64, pure Windows system DLL imports only, zero app-local DLL dependencies.
-- Source boundary checks (`tools/verify_source.py`), packaging integrity, and Windows Defender scan.
+- **October `CPU_P2` 185-loop suite (`25 MHz`):** Warm `143/185 <= 1%` (`173/185 <= 2%`, med `0.47%`), Cold `146/185 <= 1%` (`170/185 <= 2%`, med `0.34%`).
+- **December `fp05` 97,000-frame tour (`24.576 MHz`):** `33/36` scenes PASS, `17/17` zero-late live scenes within `+-0.28%` (mean `+0.134%`, med `+0.175%`, med TVD `0.0070`), `p_dur` `6/6` waited sizes within `+-1..2` ticks, `c_dur` `4/4` SPREAD.
+- **Cross-lab `CAPCOM 95682A-2` (`25 MHz`):** `idle_pass = 843.43` clk vs PCB `842.80` clk (`+0.07%`).
+- **Stock runtime & cross-arch parity:** Cold boot (`25 MHz`, `24.576 MHz`, legacy timing, and `INFINITE_CPS3_BOARD_ALL=1` on `jojobanr1`), save/reload continuation exactness, bit-exact `x86 == x64` parity, PE `LAA=True` + Windows system DLL imports only, `tools/verify_source.py`, packaging integrity, and Windows Defender scan (`0` threats).
 
-See [VERIFICATION.json](VERIFICATION.json) for exact executable hashes and results. Physical input-to-picture latency was not measured.
+## Scope & Limitations
+
+- Cache tags are timing-only (stale cache payload lines are not emulated).
+- SH-2 on-chip DMAC and `93C46` EEPROM bit-level timing are not modelled.
+- Analog DAC output stages beyond the `TDA1306T` serial mute/de-emphasis switch and `-3.02 dBFS` digital ceiling are not modelled.
+
+See [VERIFICATION.json](VERIFICATION.json) for exact executable hashes and results.

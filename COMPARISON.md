@@ -1,6 +1,6 @@
 # How fbneo-Infinite compares
 
-This page backs the summary in the [README](README.md). It compares fbneo-Infinite **1.2** with the public source of FinalBurn Neo and Fightcade's FBNeo fork, and records the hardware model and verification basis for each claim.
+This page backs the summary in the [README](README.md). It compares fbneo-Infinite **1.2.1** with the public source of FinalBurn Neo and Fightcade's FBNeo fork, and records the hardware model and verification basis for each claim.
 
 | Project | Revision compared | Notes |
 | --- | --- | --- |
@@ -9,28 +9,28 @@ This page backs the summary in the [README](README.md). It compares fbneo-Infini
 
 These are source comparisons alongside the hardware measurements named in each section. Player settings or client overlays can change behaviour in all three.
 
-## 1. Unified CPS3 CPU, video, and sound hardware model (`0x20261229`)
+## 1. Unified CPS3 CPU, video, and sound hardware model (`0x20261230`)
 
-fbneo-Infinite 1.2 upgrades `1.07b`'s CPU timing model (`0x20261017`) to a unified CPS3 hardware model (`0x20261229`) covering CPU bus timing, video DMA/CRTC/raster rules, and sound-chip rules, active by default for `sfiii3nr1`.
+fbneo-Infinite 1.2.1 upgrades `1.2`'s unified CPS3 hardware model (`0x20261229`) to silicon-parity version `0x20261230` covering CPU bus timing, video DMA/CRTC/raster rules, bus readbacks, and sound-chip rules, active by default for `sfiii3nr1` (and for any CPS3 driver when `INFINITE_CPS3_BOARD_ALL=1`).
 
-### CPU & bus timing (`src/cpu/sh2/cps3_timing.h`)
+### CPU & bus timing (`src/cpu/sh2/cps3_timing.h`, `sh2.cpp`)
 - **Dual crystal clocks:** Authentic factory **25.000 MHz** crystal (`419,467` clocks/frame) by default; `INFINITE_CPS3_CLOCK=24` selects **24.576 MHz** (`412,353` clocks/frame) for conservative clock verification.
-- **Bus & pipeline rules:** SH7604 1-deep write buffer (`WB1`), HM514260CJ7 1 KB DRAM open-page row state (`H1`), `WCR = 0xAA57` two-cycle bus idle rule (`IW`), speculative fetch on taken `BF`/`BT` (`SF`), 2-state `JMP @Rm`, `LDS.L @Rm+,PR` -> `RTS` load-use stall, 32-bit uncached flash fetches (`U32`), first-read latencies across work RAM / colour RAM / sprite RAM (`FR`), and motherboard-domain fractional carries.
-- **Scope:** Cache tracking remains timing-only (cache coherency/contents are unchanged from FBNeo).
+- **Bus & pipeline rules:** Strictly 1-in-flight SH7604 write buffer (`WB1`), `+3`-cycle delayed `CCR CP=1` purge when `CE=1` (`H4`), `TAS.B` cache bypass (SH7604 s8.5.3), HM514260CJ7 1 KB DRAM open-page row state (`H1`), `WCR = 0xAA57` two-cycle bus idle rule (`IW`), speculative fetch on taken `BF`/`BT` (`SF`), 2-state `JMP @Rm`, `LDS.L @Rm+,PR` -> `RTS` load-use stall, 32-bit uncached flash fetches (`U32`), measured peripheral latencies (`SSU REG` `7/9`, `GFX WIN RD` `5*words`), first-read latencies across work RAM / colour RAM / sprite RAM (`FR`), and motherboard-domain fractional carries.
+- **Scope:** Cache tracking remains timing-only (stale cache payload lines are not emulated); SH-2 DMAC and 93C46 EEPROM bit-level timing are not modelled.
 
-### CPS3 video hardware (`src/burn/drv/cps3/cps3_board.h`, `cps3run.cpp`)
-- **Scanline-paced Colour DMA & collisions:** Palette DMA copies at hardware scanline cadence (82 colours/active line, HSync pause), models wired-OR GFX SIMM bus collisions and the hardware run-on termination law when a start/length is written onto an active transfer, and enforces late busy-bit rise latency on status `040C000C` (bit 2 colour, bit 4 art).
-- **Progressive art uploads:** Character-graphics uploads decode and land progressively over their measured transfer time rather than instantaneously at list start (`INFINITE_CPS3_ART_AT_ONCE=1` restores instant landing for diagnostics).
-- **CRTC, blending, line budget & text rules:** Live M32 Rev01B CRTC beam readback, silicon-matched 6-bit colour blend and fade register polarity (`A8` low byte red / high byte green), hardware per-scanline sprite tile budget (`159 - nlay`, overridable via `INFINITE_CPS3_LINE_LIMIT`), C9 tilemap line-zoom, C14 SS text tile-0 rendering, and unmapped external bus-read detection.
+### CPS3 video & bus hardware (`src/burn/drv/cps3/cps3_board.h`, `cps3run.cpp`)
+- **Deterministic scanline-paced Colour DMA & collisions:** Palette DMA copies at hardware scanline cadence (82 colours/active line, 270-MCLK HSync pause, deterministic release wall `BV_MCLK_HOLD_PHI = 2659`), models wired-OR GFX SIMM bus collisions and the hardware run-on termination law when a start/length is written onto an active transfer, and enforces late busy-bit rise latency on status `040C000C` (bit 2 colour, bit 4 art).
+- **1,024-entry Sprite-List DMA & progressive art uploads:** Models `0x040C0082` Sprite-List DMA (`34.5 MCLK/entry`, `1,024`-entry cap, `BUSY_SPR` bit 0, `/RDY` Sprite-RAM read stalls) and progressive character-graphics decoding with `+32%` compressed `cmd 3` duration weighting (`INFINITE_CPS3_ART_AT_ONCE=1` restores instant landing for diagnostics).
+- **CRTC, bus readbacks, blending, line budget & text rules:** Live `M32' Rev01B` CRTC beam readback across 8/16/32-bit widths with true `DL-2729` 384-px and 496-px pixel clocks, `SSU` (`0xFF00`) and `DL-2829` CCU (`07FF0000..48`, `05150000`) readbacks, silicon-matched 6-bit/8-bit colour blend and fade register polarity (`A8` low byte red / high byte green), hardware per-scanline sprite tile budget (`159 - nlay`, overridable via `INFINITE_CPS3_LINE_LIMIT`), C9 tilemap line-zoom, C14 SS text tile-0 rendering, and unmapped external bus-read detection.
 
 ### CPS3 sound chip (`src/burn/drv/cps3/cps3snd.cpp`)
-- **CPU-time rendering (R1–R8):** Sound registers at `040E0000-03FF` advance voices up to the exact native sample due at the CPU's cycle within the frame; one-shot end clears the status key bit without clearing the written latch (`0 -> 1` write-edge re-keying); 24-bit sample address wrap and end comparison; linear interpolation across the 12-bit fraction; loop overshoot preservation.
-- **Hardware mixing ceiling:** Symmetric board-internal brick-wall ceiling at `23,170` (`-3.02 dBFS`, overridable via `INFINITE_CPS3_SND_CEILING`).
+- **CPU-time rendering (R1–R8):** Sound registers at `040E0000-03FF` advance voices up to the exact native sample due at the CPU's cycle within the frame; one-shot end clears the status key bit without clearing the written latch (`0 -> 1` write-edge re-keying); 24-bit sample address wrap and end compare; linear interpolation across the 12-bit fraction; loop overshoot preservation.
+- **Serial audio switch & hardware mixing ceiling:** Models `0x05000C02` 3-wire serial audio switch (`TDA1306T` `-53.6 dB` mute and `50/15 us` de-emphasis IIR) and the symmetric board-internal brick-wall ceiling at `23,170` (`-3.02 dBFS`, overridable via `INFINITE_CPS3_SND_CEILING`).
 
 ### Hardware verification & switching it off
-- Verified 100% against probe film captured from both Standard (`24.576 MHz`) and Custom (`25.000 MHz`) CPS3 boards.
+- Verified against captures from four physical CPS3 boards across Standard (`24.576 MHz`) and Custom (`25.000 MHz`) crystals.
 - Neither [upstream FBNeo](https://github.com/finalburnneo/FBNeo/blob/692bd92d526f2e9ab82251ba155bcf7b293a6f03/src/burn/drv/cps3/cps3run.cpp#L2131) nor [Fightcade FBNeo](https://github.com/fightcadeorg/fightcade-fbneo/blob/c95950140e2424643a0bb589dc444f0defe03155/src/burn/drv/cps3/cps3run.cpp#L2077) implements these CPS3 CPU bus, video DMA/line-budget, or sound hardware models.
-- Set `INFINITE_CPS3_TIMING=0` to revert `sfiii3nr1` to legacy standard timing. Save states tag their timing version (`0x20261229`), so states from `1.07b`, upstream FBNeo, or Fightcade are refused while board timing is active.
+- Set `INFINITE_CPS3_TIMING=0` to revert `sfiii3nr1` to legacy standard timing, or `INFINITE_CPS3_BOARD_ALL=1` to run any CPS3 driver or test ROM on the `0x20261230` board model. Save states tag their timing version (`0x20261230`), so states from `1.2`, `1.07b`, upstream FBNeo, or Fightcade are refused while board timing is active.
 
 ## 2. When the characters appear
 
@@ -72,4 +72,4 @@ No GGPO runtime or bridge DLL is included in fbneo-Infinite; standalone local pl
 
 - No physical input-to-picture or audible latency numbers (controller, USB, Windows, GPU queue, and display timings are not measured here).
 - No percentage accuracy or speed score against FBNeo or Fightcade as a whole.
-- Board timing, video/sound hardware rules, and zero-slip presentation apply to `sfiii3nr1`; other drivers keep FBNeo's standard behaviour.
+- Board timing, video/sound hardware rules, and zero-slip presentation apply to `sfiii3nr1` by default; `INFINITE_CPS3_BOARD_ALL=1` applies the board model (with clean board-latched presentation) to any CPS3 driver or test ROM. Other non-CPS3 drivers keep FBNeo's standard behaviour.
