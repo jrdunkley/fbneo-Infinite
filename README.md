@@ -16,7 +16,7 @@ A real CPS3 board does not execute instructions against instant memory, copy pal
 - **Board-faithful CPS3 video hardware (`cps3_board.h`):** Scanline-paced Colour DMA with wired-OR bus collision and run-on rules, progressive character-graphics art upload landing with measured busy-bit rise latency, live M32 Rev01B CRTC beam readback, silicon-accurate 6-bit colour blend and fade register polarity (register `A8` low byte red / high byte green), per-scanline hardware sprite tile budget (`159 - nlay`), C9 tilemap line-zoom, C14 SS text tile-0 rendering, and unmapped bus-read detection.
 - **Board-faithful CPS3 sound chip (`cps3snd.cpp`):** CPU-time sample stepping with hardware one-shot voice end clearing, `0 -> 1` write-edge re-keying, 24-bit sample address wrap and end comparison, linear interpolation, loop overshoot preservation, and the board's symmetric `-3.02 dBFS` (`23,170`) mixing ceiling (`INFINITE_CPS3_SND_CEILING` override available).
 
-Full empirical hardware measurements and board-probe methodology are published in [*Empirical Hardware Characterization of the CPS3*](https://doi.org/10.5281/zenodo.25767757).
+Full hardware measurements and board-probe methodology are published in [*Empirical Hardware Characterization of the CPS3*](https://doi.org/10.5281/zenodo.25767757).
 
 ### Characters appear one frame sooner, and nothing slips out of step
 
