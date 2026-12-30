@@ -1,6 +1,6 @@
 # fbneo-Infinite
 
-**Street Fighter III: 3rd Strike, timed, drawn, and sounded like real CPS3 arcade silicon.**
+**Street Fighter III: 3rd Strike, timed, drawn, and sounded like real CPS3.**
 
 fbneo-Infinite is the standalone emulator from Super Street Fighter 3 (Infinite), released on its own as a FinalBurn Neo fork for Windows. It runs 3rd Strike on a unified CPS3 hardware model—CPU bus timing, video DMA/CRTC/raster rules, and sound-chip rules—verified against real hardware film from both Standard (`24.576 MHz`) and Custom (`25.000 MHz`) CPS3 boards, while placing characters on screen in the board's frame with stage scroll and graphics in step. Every other FBNeo game is still here and runs as before.
 
