@@ -1472,7 +1472,7 @@ UINT16 __fastcall cps3RamReadWord(UINT32 addr)
 	addr &= 0x7ffff;
 
 	if (addr == cps3_speedup_ram_address )
-		if (Sh2GetPC(0) == cps3_speedup_code_address) {
+		if (Sh2GetPC(0) == cps3_speedup_code_address && InfiniteCps3MaySuspend()) {
 			bprintf(PRINT_NORMAL, _T("Ram Attempt to read long value of location %8x\n"), addr);
 			Sh2BurnUntilInt(0);
 		}
@@ -1488,7 +1488,7 @@ UINT16 __fastcall cps3RamReadWord(UINT32 addr)
 UINT32 __fastcall cps3RamReadLong(UINT32 addr)
 {
 	if (addr == cps3_speedup_ram_address )
-		if (Sh2GetPC(0) == cps3_speedup_code_address)
+		if (Sh2GetPC(0) == cps3_speedup_code_address && InfiniteCps3MaySuspend())
 			Sh2BurnUntilInt(0);
 		
 	addr &= 0x7ffff;
@@ -1750,7 +1750,7 @@ INT32 cps3Init()
 		Sh2Open(0);
 
 #ifdef SPEED_HACK
-		cps3speedhack = 1;
+		cps3speedhack = Cps3BoardDriverWanted() ? 0 : 1;
 #endif
 
 		// Map sh-2 memory:
@@ -1854,12 +1854,14 @@ INT32 cps3Init()
 		}
 
 #ifdef SPEED_HACK
-		// install speedup read handler
-		Sh2MapHandler(5,			0x02000000 | (cps3_speedup_ram_address & 0x030000),
-							0x0200ffff | (cps3_speedup_ram_address & 0x030000), MAP_READ);
-		Sh2SetReadByteHandler (5, cps3RamReadByte);
-		Sh2SetReadWordHandler (5, cps3RamReadWord);
-		Sh2SetReadLongHandler (5, cps3RamReadLong);
+		if (!Cps3BoardDriverWanted()) {
+			// install speedup read handler (legacy timing only; board timing spins cleanly without suspension)
+			Sh2MapHandler(5,			0x02000000 | (cps3_speedup_ram_address & 0x030000),
+								0x0200ffff | (cps3_speedup_ram_address & 0x030000), MAP_READ);
+			Sh2SetReadByteHandler (5, cps3RamReadByte);
+			Sh2SetReadWordHandler (5, cps3RamReadWord);
+			Sh2SetReadLongHandler (5, cps3RamReadLong);
+		}
 #endif
 
 	}
