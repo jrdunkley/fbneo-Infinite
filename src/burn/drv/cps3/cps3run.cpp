@@ -35,7 +35,7 @@ Port to FBA by OopsWare
 // character batch the next VBlank handler starts before its latch (see Cps3PresentApplyBatch). sfiii3nr1
 // always uses 3; modes 0-2 remain for other drivers and, through INFINITE_CPS3_PRESENT, for diagnostics.
 INT32 nInfiniteCps3Speedhack = 3;
-// FBneo Infinite uses the board-derived model by default for sfiii3nr1.
+// FBneo Infinite uses the board-derived model by default for all CPS3 drivers.
 // Unresolved physical timing limits are documented with the measured evidence.
 INT32 nInfiniteCps3Timing = 1;
 INT32 nInfiniteCps3ZeroFrame = 2;
@@ -318,14 +318,15 @@ static void cps3_decrypt_game(void)
 }
 
 
-// Unified CPS3 hardware model (CPU + video + sound): active by default for sfiii3nr1,
-// or for any CPS3 driver when INFINITE_CPS3_BOARD_ALL=1 (e.g. sfiii2n, sfiii3n, test ROMs).
+// Unified CPS3 hardware model (CPU + video + sound): active by default for all CPS3 drivers
+// (set INFINITE_CPS3_BOARD_ALL=0 to restrict to sfiii3nr1 only).
 static INT32 Cps3BoardDriverWanted()
 {
 	if (nInfiniteCps3Timing != 1) return 0;
-	if (!strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1")) return 1;
 	const char *all = getenv("INFINITE_CPS3_BOARD_ALL");
-	return (all && all[0] == '1' && !all[1]) ? 1 : 0;
+	if (all && all[0] == '0' && !all[1])
+		return !strcmp(BurnDrvGetTextA(DRV_NAME), "sfiii3nr1") ? 1 : 0;
+	return 1;
 }
 
 #include "cram_tracking.h"
@@ -1514,7 +1515,7 @@ static void Cps3PatchRegion()
 
 static INT32 Cps3Reset()
 {
-	// Bound the new model to sfiii3nr1 by default, or any CPS3 driver under INFINITE_CPS3_BOARD_ALL=1.
+	// Unified board model enabled by default for all CPS3 drivers (INFINITE_CPS3_BOARD_ALL=0 limits to sfiii3nr1).
 	Sh2SetCps3Timing(Cps3BoardDriverWanted() ? (bvClock24 ? 2 : 1) : 0);
 	bvBusHung = 0;
 	InfiniteCps3IdleReset(&infiniteIdle);
